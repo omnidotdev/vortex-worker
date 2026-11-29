@@ -5,6 +5,7 @@
 
 import {
   boolean,
+  date,
   index,
   integer,
   jsonb,
@@ -377,6 +378,30 @@ export const pluginUsageTable = pgTable(
 
 export type PluginUsage = typeof pluginUsageTable.$inferSelect;
 export type NewPluginUsage = typeof pluginUsageTable.$inferInsert;
+
+/**
+ * Usage counter table - mirrors vortex-api's durable metered usage counter.
+ * One row per (workspace, meter, UTC month). The monthly run cap is enforced
+ * against this counter (never by counting `workflow_run` rows, which cascade
+ * away with their workflow). Owned and migrated by vortex-api
+ */
+export const usageCounterTable = pgTable(
+  "usage_counter",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    organizationId: text("organization_id").notNull(),
+    meterKey: text("meter_key").notNull(),
+    periodStart: date("period_start", { mode: "string" }).notNull(),
+    count: integer().notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
+  },
+  (table) => [
+    uniqueIndex(
+      "usage_counter_organization_id_meter_key_period_start_index",
+    ).on(table.organizationId, table.meterKey, table.periodStart),
+  ],
+);
 
 /**
  * Dead letter event table - stores failed routing events for retry/debugging.

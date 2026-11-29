@@ -7,6 +7,7 @@
  */
 
 import { NatsAdapter } from "adapters";
+import { admitRuns } from "billing/runCap";
 import { getDb } from "db";
 import { workflowRunTable, workflowTable } from "db/schema";
 import { eq } from "drizzle-orm";
@@ -71,6 +72,17 @@ async function dispatchFromNats(
   let runId: string | undefined;
 
   try {
+    // Enforce the workspace's monthly run cap before starting the run
+    if (
+      !(await admitRuns({
+        organizationId,
+        workflowId,
+        trigger: "nats",
+      }))
+    ) {
+      return;
+    }
+
     const [run] = await db
       .insert(workflowRunTable)
       .values({

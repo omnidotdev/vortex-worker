@@ -1,3 +1,5 @@
+import { RUN_LIMIT_REACHED_MESSAGE } from "billing/runAdmission";
+import { admitRuns } from "billing/runCap";
 import { eq } from "drizzle-orm";
 import { match } from "ts-pattern";
 
@@ -1925,6 +1927,18 @@ async function executeSubworkflow(
 
   if (!targetWorkflow.isActive) {
     throw new ConfigError("Subworkflow is disabled", { workflowId });
+  }
+
+  // A subworkflow is its own run, so it counts against the calling
+  // workspace's monthly run cap
+  if (
+    !(await admitRuns({
+      organizationId: ctx.organizationId ?? targetWorkflow.organizationId,
+      workflowId,
+      trigger: "subworkflow",
+    }))
+  ) {
+    throw new ExecutionError(RUN_LIMIT_REACHED_MESSAGE, { workflowId });
   }
 
   // Generate a unique run ID for the child workflow

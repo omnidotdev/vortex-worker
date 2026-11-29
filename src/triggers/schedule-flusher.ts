@@ -6,6 +6,7 @@
  * flushed and dispatched.
  */
 
+import { admitRuns } from "billing/runCap";
 import { getDb } from "db";
 import { workflowRunTable, workflowTable } from "db/schema";
 import { eq } from "drizzle-orm";
@@ -59,6 +60,17 @@ async function flushScheduleQueues(): Promise<void> {
         let runId: string | undefined;
 
         try {
+          // Enforce the workspace's monthly run cap before starting the run
+          if (
+            !(await admitRuns({
+              organizationId: workflow.organizationId,
+              workflowId: workflow.id,
+              trigger: "schedule_flush",
+            }))
+          ) {
+            continue;
+          }
+
           let parsedData: unknown;
           try {
             parsedData = JSON.parse(eventPayload);
