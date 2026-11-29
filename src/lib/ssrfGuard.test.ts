@@ -555,12 +555,25 @@ describe("vetWebSocketUrl", () => {
 });
 
 describe("non-canonical IPv4 forms", () => {
-  // The system resolver reads a leading zero as octal: 012.0.0.1 is
-  // 10.0.0.1 and 0177.0.0.1 is 127.0.0.1. These must never be parsed as
-  // decimal literals; they go to the resolver and its real answer is checked
+  // A libc resolver reads a leading zero as octal: 012.0.0.1 is 10.0.0.1 and
+  // 0177.0.0.1 is 127.0.0.1. These must never be parsed as decimal literals;
+  // they go to the resolver and its answer is checked. Resolvers differ (some
+  // refuse these forms outright), so the tests answer as a libc resolver does
+  const libcResolver = () =>
+    resolverFor({
+      "012.0.0.1": ["10.0.0.1"],
+      "0177.0.0.1": ["127.0.0.1"],
+      "0x7f.0.0.1": ["127.0.0.1"],
+      "127.1": ["127.0.0.1"],
+    });
+
   for (const host of ["012.0.0.1", "0177.0.0.1", "0x7f.0.0.1", "127.1"]) {
-    it(`refuses ${host} via its real resolution`, async () => {
-      await expect(vetHost(host)).rejects.toThrow(/private\/internal/);
+    it(`refuses ${host} by what it resolves to`, async () => {
+      const resolver = libcResolver();
+      await expect(vetHost(host, { resolver })).rejects.toThrow(
+        /private\/internal/,
+      );
+      expect(resolver).toHaveBeenCalledWith(host);
     });
   }
 
@@ -582,9 +595,9 @@ describe("non-canonical IPv4 forms", () => {
       "host=0177.0.0.1 port=5432",
       "postgres://u:p@93.184.215.14/app?host=012.0.0.1",
     ]) {
-      await expect(assertSafeEndpoint(endpoint)).rejects.toThrow(
-        /private\/internal/,
-      );
+      await expect(
+        assertSafeEndpoint(endpoint, { resolver: libcResolver() }),
+      ).rejects.toThrow(/private\/internal/);
     }
   });
 
@@ -703,8 +716,9 @@ describe("createVettingLookup", () => {
   });
 
   it("refuses octal and cluster names", async () => {
+    const resolver = resolverFor({ "0177.0.0.1": ["127.0.0.1"] });
     for (const host of ["0177.0.0.1", "vortex-cache.fractal-vortex.svc"]) {
-      const result = await lookupOnce(host, {}, {});
+      const result = await lookupOnce(host, {}, { resolver });
       expect(result.error?.message).toMatch(/private\/internal/);
     }
   });
@@ -763,8 +777,9 @@ describe("pinEndpointUrl", () => {
     await expect(
       pinEndpointUrl("redis://broker.example.com:6379", { resolver }),
     ).rejects.toThrow(/private\/internal/);
-    await expect(pinEndpointUrl("redis://012.0.0.1:6379")).rejects.toThrow(
-      /private\/internal/,
-    );
+    const octal = resolverFor({ "012.0.0.1": ["10.0.0.1"] });
+    await expect(
+      pinEndpointUrl("redis://012.0.0.1:6379", { resolver: octal }),
+    ).rejects.toThrow(/private\/internal/);
   });
 });

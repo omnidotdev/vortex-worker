@@ -39,11 +39,11 @@ describe("RabbitMQ provider", () => {
     expect(result.error).toMatch(/private\/internal/);
   });
 
-  it("refuses internal and octal broker hosts", async () => {
+  it("refuses internal broker hosts", async () => {
     for (const providerConfig of [
       { url: "amqp://guest:guest@10.0.0.5:5672" },
       { url: "amqp://rabbitmq.fractal-vortex.svc.cluster.local" },
-      { host: "0177.0.0.1" },
+      { host: "127.0.0.1" },
     ]) {
       const result = await push(
         { queueName: "jobs", provider: "rabbitmq", providerConfig, message: 1 },
@@ -82,7 +82,7 @@ describe("Valkey provider", () => {
   it("refuses internal hosts", async () => {
     for (const providerConfig of [
       { url: "redis://vortex-cache.fractal-vortex.svc:6379" },
-      { url: "redis://012.0.0.1:6379" },
+      { url: "redis://[::ffff:10.0.0.1]:6379" },
       { host: "localhost" },
       { host: "169.254.169.254", port: 6379 },
     ]) {
