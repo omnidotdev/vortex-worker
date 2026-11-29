@@ -6,7 +6,7 @@
  * Uses an instance pool so concurrent callers can run the same plugin in parallel.
  */
 
-import { assertSafeUrl } from "lib/ssrf";
+import { assertSafeResolvedUrl, guardedFetch } from "lib/ssrf";
 import { stateStore } from "../state/store";
 import {
   PluginFunctionNotFoundError,
@@ -293,7 +293,15 @@ export class ExtismPluginHost implements PluginHost {
     this.pool = new PluginPool(options?.pool);
   }
 
-  async load(manifest: PluginManifest): Promise<LoadedPlugin> {
+  /**
+   * Load a plugin. `options.organizationId` names the org whose manifest
+   * this is, for the outbound guard on a `url` WASM source (only the platform
+   * org may fetch from a whitelisted internal host)
+   */
+  async load(
+    manifest: PluginManifest,
+    options: { organizationId?: string } = {},
+  ): Promise<LoadedPlugin> {
     // Check if already loaded
     const existing = this.plugins.get(manifest.id);
     if (existing?.isLoaded) {
@@ -305,7 +313,10 @@ export class ExtismPluginHost implements PluginHost {
 
     try {
       // Build Extism manifest from our manifest format
-      const extismManifest = await this.buildExtismManifest(manifest);
+      const extismManifest = await this.buildExtismManifest(
+        manifest,
+        options.organizationId,
+      );
 
       const pluginOptions = {
         useWasi: true,
@@ -474,17 +485,22 @@ export class ExtismPluginHost implements PluginHost {
           }
 
           try {
-            // SSRF guard: a plugin-supplied URL must not reach internal/private
-            // addresses (cloud metadata, RFC1918, cluster hostnames). Mirrors
-            // the `http` builtin. Throws -> handled by the catch below.
-            assertSafeUrl(request.url);
-
-            const response = await fetch(request.url, {
-              method: request.method ?? "GET",
-              headers: request.headers,
-              body: request.body,
-              redirect: "error",
-            });
+            // Outbound guard: a plugin-supplied URL must not reach internal
+            // addresses (cloud metadata, RFC1918, cluster hostnames). The
+            // resolved address is vetted and pinned. Throws -> handled below
+            const response = await guardedFetch(
+              request.url,
+              {
+                method: request.method ?? "GET",
+                headers: request.headers,
+                body: request.body,
+                redirect: "error",
+              },
+              {
+                organizationId: ctx.hostContext<{ organizationId?: string }>()
+                  ?.organizationId,
+              },
+            );
 
             const responseBody = await response.text();
             return ctx.store(
@@ -509,7 +525,10 @@ export class ExtismPluginHost implements PluginHost {
   /**
    * Build Extism manifest from Vortex plugin manifest.
    */
-  private async buildExtismManifest(manifest: PluginManifest): Promise<{
+  private async buildExtismManifest(
+    manifest: PluginManifest,
+    organizationId?: string,
+  ): Promise<{
     wasm: Array<{
       url?: string;
       path?: string;
@@ -520,6 +539,9 @@ export class ExtismPluginHost implements PluginHost {
     const wasmSource = manifest.wasm as WasmSource;
 
     if ("url" in wasmSource) {
+      // Extism fetches the module itself, so vet the resolved address first
+      await assertSafeResolvedUrl(wasmSource.url, { organizationId });
+
       // Pass the expected hash through so Extism verifies the fetched module.
       // A url source without a hash is an unverified remote fetch
       return {

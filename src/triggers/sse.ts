@@ -138,7 +138,10 @@ async function startSseConnection(workflow: {
   definition: unknown;
   sseConfig: SseTriggerConfig;
 }): Promise<void> {
-  const adapter = new SseAdapter(workflow.sseConfig);
+  const adapter = new SseAdapter({
+    ...workflow.sseConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {

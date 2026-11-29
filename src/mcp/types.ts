@@ -11,6 +11,11 @@ export type MCPServerConfig = {
   id: string;
   /** Human-readable name */
   name: string;
+  /**
+   * Organization that owns the server. Remote transports run every request
+   * through the outbound guard for this org
+   */
+  organizationId?: string;
   /** Transport type. Defaults to "stdio" */
   transport?: "stdio" | "sse" | "http";
   // stdio fields (required when transport = "stdio" or omitted)

@@ -4,6 +4,8 @@
  * File operations for local and cloud storage (S3, GCS, Azure).
  */
 
+import { assertSafeResolvedUrl, createVettedAgents } from "lib/ssrf";
+
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
 
@@ -13,6 +15,11 @@ type FileProvider = "local" | "s3" | "gcs" | "azure";
 interface FileInput {
   /** File path or key */
   path: string;
+  /**
+   * Executing workflow's org, set from the plugin context by the action
+   * handlers (never from step inputs)
+   */
+  organizationId?: string;
   /** Storage provider */
   provider?: FileProvider;
   /** Provider-specific configuration */
@@ -200,8 +207,17 @@ const s3Provider: FileProviderImpl = {
       }
 
       const { S3Client, GetObjectCommand } = await import("@aws-sdk/client-s3");
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -255,8 +271,17 @@ const s3Provider: FileProviderImpl = {
       }
 
       const { S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3");
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -314,8 +339,17 @@ const s3Provider: FileProviderImpl = {
       const { S3Client, DeleteObjectCommand } = await import(
         "@aws-sdk/client-s3"
       );
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -362,8 +396,17 @@ const s3Provider: FileProviderImpl = {
       const { S3Client, ListObjectsV2Command } = await import(
         "@aws-sdk/client-s3"
       );
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -423,8 +466,17 @@ const s3Provider: FileProviderImpl = {
       const { S3Client, HeadObjectCommand } = await import(
         "@aws-sdk/client-s3"
       );
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -483,8 +535,17 @@ const s3Provider: FileProviderImpl = {
       );
       const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
 
+      // Outbound guard: a custom endpoint must not be an internal host
+      if (config.endpoint) {
+        await assertSafeResolvedUrl(config.endpoint, {
+          organizationId: input.organizationId,
+        });
+      }
       const client = new S3Client({
         region: config.region ?? "us-east-1",
+        requestHandler: createVettedAgents({
+          organizationId: input.organizationId,
+        }),
         ...(config.endpoint && { endpoint: config.endpoint }),
         ...(config.accessKeyId &&
           config.secretAccessKey && {
@@ -798,6 +859,54 @@ const gcsProvider: FileProviderImpl = {
 
 // Azure Blob provider
 
+/**
+ * Outbound guard for an Azure connection string: every endpoint the SDK would
+ * call must not be an internal host. That is each explicit `*Endpoint=` and,
+ * without one, the blob endpoint the SDK builds from `AccountName` and
+ * `EndpointSuffix` (`https://<account>.blob.<suffix>`)
+ */
+const assertSafeAzureConnectionString = async (
+  connectionString: string,
+  organizationId: string | undefined,
+): Promise<void> => {
+  const guard = { organizationId };
+  // The development-storage shortcut targets a local emulator on loopback
+  if (/UseDevelopmentStorage\s*=\s*true/i.test(connectionString)) {
+    throw new Error("Blocked request to private/internal address: localhost");
+  }
+
+  const fields = new Map<string, string>();
+  for (const part of connectionString.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    fields.set(
+      part.slice(0, eq).trim().toLowerCase(),
+      part.slice(eq + 1).trim(),
+    );
+  }
+
+  const endpoints = [...fields]
+    .filter(([key]) => key.endsWith("endpoint"))
+    .map(([, value]) => value);
+  if (!fields.has("blobendpoint")) {
+    const account = fields.get("accountname") ?? "";
+    const suffix = fields.get("endpointsuffix") ?? "core.windows.net";
+    endpoints.push(`https://${account ? `${account}.` : ""}blob.${suffix}`);
+  }
+
+  for (const endpoint of endpoints) {
+    await assertSafeResolvedUrl(endpoint, guard);
+  }
+};
+
+/** Outbound guard for the blob endpoint built from an account name */
+const assertSafeAzureAccountUrl = async (
+  url: string,
+  organizationId: string | undefined,
+): Promise<void> => {
+  await assertSafeResolvedUrl(url, { organizationId });
+};
+
 interface AzureConfig {
   container: string;
   connectionString?: string;
@@ -822,6 +931,10 @@ const azureProvider: FileProviderImpl = {
       let blobService: InstanceType<typeof BlobServiceClient>;
 
       if (config.connectionString) {
+        await assertSafeAzureConnectionString(
+          config.connectionString,
+          input.organizationId,
+        );
         blobService = BlobServiceClient.fromConnectionString(
           config.connectionString,
         );
@@ -833,10 +946,9 @@ const azureProvider: FileProviderImpl = {
           config.accountName,
           config.accountKey,
         );
-        blobService = new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential,
-        );
+        const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+        await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+        blobService = new BlobServiceClient(accountUrl, credential);
       } else {
         return {
           success: false,
@@ -892,6 +1004,10 @@ const azureProvider: FileProviderImpl = {
       let blobService: InstanceType<typeof BlobServiceClient>;
 
       if (config.connectionString) {
+        await assertSafeAzureConnectionString(
+          config.connectionString,
+          input.organizationId,
+        );
         blobService = BlobServiceClient.fromConnectionString(
           config.connectionString,
         );
@@ -903,10 +1019,9 @@ const azureProvider: FileProviderImpl = {
           config.accountName,
           config.accountKey,
         );
-        blobService = new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential,
-        );
+        const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+        await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+        blobService = new BlobServiceClient(accountUrl, credential);
       } else {
         return {
           success: false,
@@ -962,6 +1077,10 @@ const azureProvider: FileProviderImpl = {
       let blobService: InstanceType<typeof BlobServiceClient>;
 
       if (config.connectionString) {
+        await assertSafeAzureConnectionString(
+          config.connectionString,
+          input.organizationId,
+        );
         blobService = BlobServiceClient.fromConnectionString(
           config.connectionString,
         );
@@ -973,10 +1092,9 @@ const azureProvider: FileProviderImpl = {
           config.accountName,
           config.accountKey,
         );
-        blobService = new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential,
-        );
+        const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+        await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+        blobService = new BlobServiceClient(accountUrl, credential);
       } else {
         return {
           success: false,
@@ -1024,6 +1142,10 @@ const azureProvider: FileProviderImpl = {
       let blobService: InstanceType<typeof BlobServiceClient>;
 
       if (config.connectionString) {
+        await assertSafeAzureConnectionString(
+          config.connectionString,
+          input.organizationId,
+        );
         blobService = BlobServiceClient.fromConnectionString(
           config.connectionString,
         );
@@ -1035,10 +1157,9 @@ const azureProvider: FileProviderImpl = {
           config.accountName,
           config.accountKey,
         );
-        blobService = new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential,
-        );
+        const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+        await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+        blobService = new BlobServiceClient(accountUrl, credential);
       } else {
         return {
           success: false,
@@ -1097,6 +1218,10 @@ const azureProvider: FileProviderImpl = {
       let blobService: InstanceType<typeof BlobServiceClient>;
 
       if (config.connectionString) {
+        await assertSafeAzureConnectionString(
+          config.connectionString,
+          input.organizationId,
+        );
         blobService = BlobServiceClient.fromConnectionString(
           config.connectionString,
         );
@@ -1108,10 +1233,9 @@ const azureProvider: FileProviderImpl = {
           config.accountName,
           config.accountKey,
         );
-        blobService = new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential,
-        );
+        const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+        await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+        blobService = new BlobServiceClient(accountUrl, credential);
       } else {
         return {
           success: false,
@@ -1170,10 +1294,9 @@ const azureProvider: FileProviderImpl = {
         config.accountName,
         config.accountKey,
       );
-      const blobService = new BlobServiceClient(
-        `https://${config.accountName}.blob.core.windows.net`,
-        credential,
-      );
+      const accountUrl = `https://${config.accountName}.blob.core.windows.net`;
+      await assertSafeAzureAccountUrl(accountUrl, input.organizationId);
+      const blobService = new BlobServiceClient(accountUrl, credential);
 
       const containerClient = blobService.getContainerClient(config.container);
       const blobClient = containerClient.getBlobClient(input.path);
@@ -1239,9 +1362,12 @@ const getProvider = (providerName?: FileProvider): FileProviderImpl => {
 
 const readFile = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as FileInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as FileInput;
   if (!input.path) {
     return { success: false, error: "Path is required", durationMs: 0 };
   }
@@ -1250,9 +1376,12 @@ const readFile = async (
 
 const writeFile = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as FileWriteInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as FileWriteInput;
   if (!input.path) {
     return { success: false, error: "Path is required", durationMs: 0 };
   }
@@ -1261,9 +1390,12 @@ const writeFile = async (
 
 const deleteFile = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as FileInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as FileInput;
   if (!input.path) {
     return { success: false, error: "Path is required", durationMs: 0 };
   }
@@ -1272,9 +1404,12 @@ const deleteFile = async (
 
 const listFiles = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as FileListInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as FileListInput;
   if (!input.path && !input.pattern) {
     return {
       success: false,
@@ -1287,9 +1422,12 @@ const listFiles = async (
 
 const fileExists = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as FileInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as FileInput;
   if (!input.path) {
     return { success: false, error: "Path is required", durationMs: 0 };
   }
@@ -1298,9 +1436,12 @@ const fileExists = async (
 
 const presignedUrl = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as PresignedUrlInput;
+  const input = {
+    ...inputs,
+    organizationId: context?.organizationId,
+  } as unknown as PresignedUrlInput;
   if (!input.path) {
     return { success: false, error: "Path is required", durationMs: 0 };
   }

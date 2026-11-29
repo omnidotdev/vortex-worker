@@ -25,6 +25,8 @@ import type {
 export interface InitializeInput {
   workflowId?: string;
   runId: string;
+  /** Organization that owns the run, for org-scoped steps */
+  organizationId?: string;
   triggerData: Record<string, unknown>;
   definition: WorkflowDefinition | Record<string, unknown>;
 }
@@ -89,7 +91,12 @@ export async function initializeWorkflow(
   }
 
   // Create execution context
-  const context = createExecutionContext(workflowId, runId, triggerData);
+  const context = createExecutionContext(
+    workflowId,
+    runId,
+    triggerData,
+    input.organizationId,
+  );
 
   return {
     definition: dslDef,

@@ -4,6 +4,8 @@
  * HTML parsing, web scraping, and DOM manipulation.
  */
 
+import { guardedFetch } from "lib/ssrf";
+
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
 
@@ -259,7 +261,7 @@ const extractMetaTags = (html: string): Record<string, string> => {
  */
 const parse = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -269,7 +271,12 @@ const parse = async (
 
     // Fetch URL if needed
     if (input.isUrl) {
-      const response = await fetch(input.source);
+      // Outbound guard: vets and pins the resolved address, re-vets redirects
+      const response = await guardedFetch(
+        input.source,
+        {},
+        { organizationId: context?.organizationId },
+      );
       if (!response.ok) {
         throw new Error(
           `Failed to fetch URL: ${response.status} ${response.statusText}`,
@@ -464,7 +471,7 @@ const extractTable = async (
  */
 const scrape = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -476,10 +483,12 @@ const scrape = async (
     const timeoutId = setTimeout(() => controller.abort(), timeout);
 
     try {
-      const response = await fetch(input.url, {
-        headers: input.headers,
-        signal: controller.signal,
-      });
+      // Outbound guard: vets and pins the resolved address, re-vets redirects
+      const response = await guardedFetch(
+        input.url,
+        { headers: input.headers, signal: controller.signal },
+        { organizationId: context?.organizationId },
+      );
 
       clearTimeout(timeoutId);
 

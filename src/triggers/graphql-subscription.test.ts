@@ -78,6 +78,7 @@ mock.module("billing/runCap", () => ({
 mock.module("lib/logger", () => ({
   default: {
     info: mock(() => undefined),
+    debug: mock(() => undefined),
     warn: mock(() => undefined),
     error: mock(() => undefined),
   },
@@ -157,7 +158,7 @@ describe("buildActiveSubscriptions", () => {
                 trigger: {
                   type: "graphql_subscription",
                   config: {
-                    endpoint: "http://api.example.com/graphql",
+                    endpoint: "http://8.8.8.8/graphql",
                     query: "subscription { onMessage { id } }",
                   },
                 },
@@ -170,11 +171,14 @@ describe("buildActiveSubscriptions", () => {
     await buildActiveSubscriptions(workflows);
     // createClient should have been called with the ws:// URL
     const { createClient } = await import("graphql-ws");
-    expect(createClient).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: "ws://api.example.com/graphql",
-      }),
-    );
+    // `url` re-vets the endpoint before every socket and returns the
+    // pinned target (a public IP literal pins to itself)
+    const options = (
+      createClient as unknown as {
+        mock: { calls: Array<[{ url: () => Promise<string> }]> };
+      }
+    ).mock.calls.at(-1)?.[0];
+    expect(await options?.url()).toBe("ws://8.8.8.8/graphql");
   });
 
   it("normalizes https:// endpoint to wss://", async () => {
@@ -190,7 +194,7 @@ describe("buildActiveSubscriptions", () => {
                 trigger: {
                   type: "graphql_subscription",
                   config: {
-                    endpoint: "https://api.example.com/graphql",
+                    endpoint: "https://8.8.8.8/graphql",
                     query: "subscription { onMessage { id } }",
                   },
                 },
@@ -202,11 +206,14 @@ describe("buildActiveSubscriptions", () => {
 
     await buildActiveSubscriptions(workflows);
     const { createClient } = await import("graphql-ws");
-    expect(createClient).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: "wss://api.example.com/graphql",
-      }),
-    );
+    // `url` re-vets the endpoint before every socket and returns the
+    // pinned target (a public IP literal pins to itself)
+    const options = (
+      createClient as unknown as {
+        mock: { calls: Array<[{ url: () => Promise<string> }]> };
+      }
+    ).mock.calls.at(-1)?.[0];
+    expect(await options?.url()).toBe("wss://8.8.8.8/graphql");
   });
 
   it("skips workflows with missing required config fields", async () => {
@@ -234,5 +241,38 @@ describe("buildActiveSubscriptions", () => {
 
     const result = await buildActiveSubscriptions(workflows);
     expect(result.size).toBe(0);
+  });
+
+  it("refuses an internal endpoint before every socket opens", async () => {
+    const workflows: Pick<Workflow, "id" | "organizationId" | "definition">[] =
+      [
+        {
+          id: "wf-gql-internal",
+          organizationId: "org-1",
+          definition: {
+            steps: [
+              {
+                type: "trigger",
+                trigger: {
+                  type: "graphql_subscription",
+                  config: {
+                    endpoint: "http://169.254.169.254/graphql",
+                    query: "subscription { onMessage { id } }",
+                  },
+                },
+              },
+            ],
+          },
+        },
+      ];
+
+    await buildActiveSubscriptions(workflows);
+    const { createClient } = await import("graphql-ws");
+    const options = (
+      createClient as unknown as {
+        mock: { calls: Array<[{ url: () => Promise<string> }]> };
+      }
+    ).mock.calls.at(-1)?.[0];
+    await expect(options?.url()).rejects.toThrow(/private\/internal/);
   });
 });

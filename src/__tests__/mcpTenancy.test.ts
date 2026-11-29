@@ -14,6 +14,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { authorizeMCPServer, ensureMCPServerForOrg } from "../mcp/access";
+import { createTransport } from "../mcp/client";
 
 import type { MCPAccessDeps, MCPServerRecord } from "../mcp/access";
 import type { MCPServerConfig } from "../mcp/types";
@@ -115,6 +116,7 @@ describe("ensureMCPServerForOrg", () => {
   ) => {
     const connected = new Set(opts.connected ?? []);
     const connects: MCPServerConfig[] = [];
+    const guardCalls: Array<{ url: string; organizationId?: string }> = [];
     const deps: MCPAccessDeps = {
       // Mirrors the real query: lookup is scoped by id AND org
       loadServer: async (id, org) =>
@@ -127,11 +129,12 @@ describe("ensureMCPServerForOrg", () => {
         },
       },
       platformOrgId: PLATFORM_ORG,
-      assertSafeUrl: async (url) => {
+      assertSafeUrl: async (url, options) => {
+        guardCalls.push({ url, organizationId: options.organizationId });
         if (opts.unsafeUrls?.includes(url)) throw new Error("blocked");
       },
     };
-    return { deps, connects };
+    return { deps, connects, guardCalls };
   };
 
   it("never spawns a tenant stdio server", async () => {
@@ -179,11 +182,60 @@ describe("ensureMCPServerForOrg", () => {
     expect(connects[0]?.transport).toBe("http");
   });
 
+  it("vets a remote URL for the server's own org", async () => {
+    const { deps, connects, guardCalls } = makeDeps([row()]);
+
+    await ensureMCPServerForOrg("server-1", TENANT_A, deps);
+    expect(guardCalls).toEqual([
+      { url: "https://mcp.example.com/mcp", organizationId: TENANT_A },
+    ]);
+    expect(connects[0]?.organizationId).toBe(TENANT_A);
+  });
+
+  it("refuses a platform remote server whose URL fails the guard", async () => {
+    // The platform org no longer skips the guard: only hosts in the internal
+    // host whitelist pass, and the guard itself decides that
+    const url = "http://169.254.169.254/mcp";
+    const { deps, connects, guardCalls } = makeDeps(
+      [row({ organizationId: PLATFORM_ORG, url })],
+      { unsafeUrls: [url] },
+    );
+
+    await expect(
+      ensureMCPServerForOrg("server-1", PLATFORM_ORG, deps),
+    ).rejects.toThrow("MCP server URL is not allowed");
+    expect(guardCalls[0]?.organizationId).toBe(PLATFORM_ORG);
+    expect(connects).toHaveLength(0);
+  });
+
   it("connects a platform stdio server for the platform org", async () => {
     const { deps, connects } = makeDeps([stdioRow(PLATFORM_ORG)]);
 
     await ensureMCPServerForOrg("server-1", PLATFORM_ORG, deps);
     expect(connects).toHaveLength(1);
+  });
+});
+
+describe("MCP remote transports", () => {
+  it("send every request through the outbound guard", async () => {
+    for (const transport of ["http", "sse"] as const) {
+      const t = createTransport({
+        id: "server-1",
+        name: "Server",
+        organizationId: TENANT_A,
+        transport,
+        url: "http://169.254.169.254/mcp",
+      });
+
+      // The transport's first request hits the guard, which refuses the
+      // metadata address before any socket opens
+      const attempt =
+        transport === "http"
+          ? t.send({ jsonrpc: "2.0", id: 1, method: "ping" })
+          : t.start();
+      await expect(attempt).rejects.toThrow(/private\/internal/);
+      await t.close();
+    }
   });
 });
 

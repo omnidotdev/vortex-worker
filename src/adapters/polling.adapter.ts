@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 
 import logger from "lib/logger";
+import { guardedFetch } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
 type PollingAdapterConfig = {
   url: string;
+  /** Org that owns the polling workflow, for the outbound guard */
+  organizationId?: string;
   intervalMs?: number;
   method?: "GET" | "POST";
   headers?: Record<string, string>;
@@ -43,6 +46,7 @@ export class PollingAdapter implements EventAdapter {
 
   #config: {
     url: string;
+    organizationId?: string;
     intervalMs: number;
     method: "GET" | "POST";
     headers?: Record<string, string>;
@@ -53,6 +57,7 @@ export class PollingAdapter implements EventAdapter {
   constructor(config: PollingAdapterConfig) {
     this.#config = {
       url: config.url,
+      organizationId: config.organizationId,
       intervalMs: config.intervalMs ?? 60_000,
       method: config.method ?? "GET",
       headers: config.headers,
@@ -95,7 +100,11 @@ export class PollingAdapter implements EventAdapter {
         fetchOptions.body = JSON.stringify(this.#config.body);
       }
 
-      const response = await fetch(this.#config.url, fetchOptions);
+      // Outbound guard: vets and pins the resolved address on every poll
+      // (so a later DNS change cannot retarget it), re-vets redirects
+      const response = await guardedFetch(this.#config.url, fetchOptions, {
+        organizationId: this.#config.organizationId,
+      });
       const body = await response.text();
 
       logger.debug("Poll completed", {

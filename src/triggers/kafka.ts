@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 // Scan interval for detecting new/removed kafka-triggered workflows (60s)
@@ -151,7 +152,10 @@ async function startKafkaConsumer(workflow: {
   definition: unknown;
   kafkaConfig: KafkaTriggerConfig;
 }): Promise<void> {
-  const adapter = new KafkaAdapter(workflow.kafkaConfig);
+  const adapter = new KafkaAdapter({
+    ...workflow.kafkaConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -172,6 +176,10 @@ async function startKafkaConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.kafkaConfig.brokers.join(","), {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("Kafka consumer started", {

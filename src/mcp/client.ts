@@ -12,6 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import logger from "lib/logger";
 import { withRetry } from "lib/retry";
+import { createGuardedFetch } from "lib/ssrf";
 
 import type {
   MCPContent,
@@ -21,6 +22,15 @@ import type {
   MCPTool,
   MCPToolResult,
 } from "./types";
+
+/**
+ * Fetch for a remote MCP transport: every request (the SSE stream, posted
+ * messages, OAuth calls) goes through the outbound guard, so the vetted
+ * address is pinned, redirects are re-vetted, and a later DNS change cannot
+ * retarget an open server at an internal host
+ */
+const guardedTransportFetch = (config: MCPServerConfig) =>
+  createGuardedFetch({ organizationId: config.organizationId });
 
 /**
  * Create the appropriate transport for an MCP server config
@@ -38,6 +48,7 @@ export function createTransport(
     }
     return new SSEClientTransport(new URL(config.url), {
       requestInit: config.headers ? { headers: config.headers } : {},
+      fetch: guardedTransportFetch(config),
     });
   }
 
@@ -49,6 +60,7 @@ export function createTransport(
     }
     return new StreamableHTTPClientTransport(new URL(config.url), {
       requestInit: config.headers ? { headers: config.headers } : {},
+      fetch: guardedTransportFetch(config),
     });
   }
 

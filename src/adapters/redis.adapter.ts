@@ -1,6 +1,7 @@
 import Redis from "iovalkey";
 
 import logger from "lib/logger";
+import { pinEndpointUrl } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
@@ -13,12 +14,16 @@ export class RedisAdapter implements EventAdapter {
 
   #config: {
     url?: string;
+    organizationId?: string;
     channels?: string[];
     patterns?: string[];
   };
 
   constructor(config: {
     url?: string;
+    /** Org that owns the trigger, for the outbound guard */
+    organizationId?: string;
+
     channels?: string[];
     patterns?: string[];
   }) {
@@ -30,9 +35,22 @@ export class RedisAdapter implements EventAdapter {
   }
 
   async start(): Promise<void> {
-    const url = this.#config.url || process.env.CACHE_URL;
-
-    this.subscriber = url ? new Redis(url) : new Redis();
+    if (this.#config.url) {
+      // Outbound guard: pinned to the vetted IP so reconnects cannot be
+      // retargeted by DNS
+      const pin = await pinEndpointUrl(this.#config.url, {
+        organizationId: this.#config.organizationId,
+      });
+      this.subscriber = new Redis(
+        pin.url,
+        pin.servername ? { tls: { servername: pin.servername } } : {},
+      );
+    } else {
+      // Platform-only fallback (the trigger refuses it for other orgs): the
+      // worker's own cache, which is operator config
+      const url = process.env.CACHE_URL;
+      this.subscriber = url ? new Redis(url) : new Redis();
+    }
 
     // Handle exact channel messages
     this.subscriber.on("message", (channel: string, message: string) => {

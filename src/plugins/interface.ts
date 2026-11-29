@@ -118,7 +118,10 @@ export interface PluginHost {
    * @throws {PluginLoadError} If WASM can't be loaded
    * @throws {PluginInitError} If plugin fails to initialize
    */
-  load(manifest: PluginManifest): Promise<LoadedPlugin>;
+  load(
+    manifest: PluginManifest,
+    options?: { organizationId?: string },
+  ): Promise<LoadedPlugin>;
 
   /**
    * Get a previously loaded plugin by ID.

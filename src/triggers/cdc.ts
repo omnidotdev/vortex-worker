@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 // Scan interval for detecting new/removed cdc-triggered workflows (60s)
@@ -153,7 +154,10 @@ async function startCdcConsumer(workflow: {
   definition: unknown;
   cdcConfig: CdcTriggerConfig;
 }): Promise<void> {
-  const adapter = new CdcAdapter(workflow.cdcConfig);
+  const adapter = new CdcAdapter({
+    ...workflow.cdcConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -174,6 +178,10 @@ async function startCdcConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.cdcConfig.connectionString, {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("CDC adapter started", {

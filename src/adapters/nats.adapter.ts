@@ -38,6 +38,10 @@ export class NatsAdapter implements EventAdapter {
   async start(): Promise<void> {
     this.connection = await connect({
       servers: this.#config.servers,
+      // Outbound guard: only the vetted configured servers, never servers a
+      // cluster gossips later (nats.js opens its own sockets, so these cannot
+      // be pinned; the trigger vets them before connecting)
+      ignoreClusterUpdates: true,
       token: this.#config.token,
       user: this.#config.user,
       pass: this.#config.pass,

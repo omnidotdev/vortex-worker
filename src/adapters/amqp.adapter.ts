@@ -1,5 +1,7 @@
 import amqplib from "amqplib";
 
+import { createVettingLookup } from "lib/ssrf";
+
 import type { Channel, ChannelModel } from "amqplib";
 import type { EventAdapter, NormalizedEvent } from "./types";
 
@@ -13,6 +15,7 @@ export class AmqpAdapter implements EventAdapter {
 
   #config: {
     url: string;
+    organizationId?: string;
     queue: string;
     exchange?: string;
     routingKey?: string;
@@ -22,6 +25,8 @@ export class AmqpAdapter implements EventAdapter {
 
   constructor(config: {
     url: string;
+    /** Org that owns the trigger, for the outbound guard */
+    organizationId?: string;
     queue: string;
     exchange?: string;
     routingKey?: string;
@@ -36,7 +41,12 @@ export class AmqpAdapter implements EventAdapter {
   }
 
   async start(): Promise<void> {
-    this.connection = await amqplib.connect(this.#config.url);
+    // Outbound guard: the socket lookup is vetted on every connect
+    this.connection = await amqplib.connect(this.#config.url, {
+      lookup: createVettingLookup({
+        organizationId: this.#config.organizationId,
+      }),
+    });
     this.channel = await this.connection.createChannel();
 
     if (this.#config.prefetch) {

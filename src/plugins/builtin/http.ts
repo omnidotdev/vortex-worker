@@ -5,13 +5,10 @@
  * Supports GET, POST, PUT, PATCH, DELETE with headers, body, and auth.
  */
 
-import { assertSafeResolvedUrl } from "lib/ssrf";
+import { guardedFetch } from "lib/ssrf";
 
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
-
-/** Maximum number of redirect hops to follow, each re-validated for SSRF */
-const MAX_REDIRECTS = 5;
 
 /** HTTP request input parameters */
 export interface HttpRequestInput {
@@ -59,7 +56,7 @@ export interface HttpResponseOutput {
  */
 const executeRequest = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -90,18 +87,6 @@ const executeRequest = async (
       return {
         success: false,
         error: `Invalid URL: "${url}". Ensure the URL includes a scheme (https://) and is a valid address`,
-        durationMs: performance.now() - startTime,
-      };
-    }
-
-    // SSRF protection: validate the RESOLVED address (DNS) before requesting,
-    // so a public hostname that resolves to an internal IP is rejected
-    try {
-      await assertSafeResolvedUrl(url);
-    } catch (err) {
-      return {
-        success: false,
-        error: err instanceof Error ? err.message : String(err),
         durationMs: performance.now() - startTime,
       };
     }
@@ -137,41 +122,19 @@ const executeRequest = async (
     const timeoutId = setTimeout(() => controller.abort(), timeout);
 
     try {
-      // Follow redirects manually so every hop is re-validated for SSRF. The
-      // browser "follow" mode would chase a 3xx Location to an internal IP
-      // without any further check, defeating the initial validation
-      let currentUrl = url;
-      let redirectsLeft = followRedirects ? MAX_REDIRECTS : 0;
-      let response = await fetch(currentUrl, {
-        method,
-        headers: requestHeaders,
-        body: requestBody,
-        signal: controller.signal,
-        redirect: "manual",
-      });
-
-      while (
-        redirectsLeft > 0 &&
-        response.status >= 300 &&
-        response.status < 400 &&
-        response.headers.get("location")
-      ) {
-        const location = response.headers.get("location") as string;
-        const nextUrl = new URL(location, currentUrl).href;
-
-        // Re-validate the resolved target of every redirect hop
-        await assertSafeResolvedUrl(nextUrl);
-
-        currentUrl = nextUrl;
-        redirectsLeft -= 1;
-        response = await fetch(currentUrl, {
+      // The outbound guard vets the resolved address, pins the connection
+      // to it, and re-vets every redirect hop (max 5)
+      const response = await guardedFetch(
+        url,
+        {
           method,
           headers: requestHeaders,
           body: requestBody,
           signal: controller.signal,
-          redirect: "manual",
-        });
-      }
+          redirect: followRedirects ? "follow" : "manual",
+        },
+        { organizationId: context?.organizationId },
+      );
 
       clearTimeout(timeoutId);
 

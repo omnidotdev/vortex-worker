@@ -129,6 +129,7 @@ export class TemporalExecutor implements WorkflowExecutor {
             definition,
             triggerData: triggerData || {},
             vortexRunId,
+            organizationId: options?.organizationId,
           },
         ],
       });

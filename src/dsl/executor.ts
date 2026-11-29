@@ -1,6 +1,6 @@
 import { RUN_LIMIT_REACHED_MESSAGE } from "billing/runAdmission";
 import { admitRuns } from "billing/runCap";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { match } from "ts-pattern";
 
 import {
@@ -1392,11 +1392,20 @@ const executeRivet = async (
   if (rivet.graphId) {
     // Load graph from rivet_graph table
     const db = getDb();
-    const rows = await db
-      .select()
-      .from(rivetGraphTable)
-      .where(eq(rivetGraphTable.id, rivet.graphId))
-      .limit(1);
+    // Only the workflow's own org's graphs; another org's id reads as not
+    // found
+    const rows = ctx.organizationId
+      ? await db
+          .select()
+          .from(rivetGraphTable)
+          .where(
+            and(
+              eq(rivetGraphTable.id, rivet.graphId),
+              eq(rivetGraphTable.organizationId, ctx.organizationId),
+            ),
+          )
+          .limit(1)
+      : [];
 
     if (rows.length === 0) {
       throw new NotFoundError("Rivet graph not found", {
@@ -1913,12 +1922,22 @@ async function executeSubworkflow(
     ctx,
   );
 
-  // Look up the target workflow by ID
+  // A workflow may only start workflows of its own org; another org's id
+  // reads as not found so ids of other orgs are not confirmed
+  if (!ctx.organizationId) {
+    throw new NotFoundError("Subworkflow not found", { workflowId });
+  }
+
   const db = getDb();
   const [targetWorkflow] = await db
     .select()
     .from(workflowTable)
-    .where(eq(workflowTable.id, workflowId))
+    .where(
+      and(
+        eq(workflowTable.id, workflowId),
+        eq(workflowTable.organizationId, ctx.organizationId),
+      ),
+    )
     .limit(1);
 
   if (!targetWorkflow) {
@@ -1933,7 +1952,7 @@ async function executeSubworkflow(
   // workspace's monthly run cap
   if (
     !(await admitRuns({
-      organizationId: ctx.organizationId ?? targetWorkflow.organizationId,
+      organizationId: ctx.organizationId,
       workflowId,
       trigger: "subworkflow",
     }))

@@ -11,7 +11,9 @@
  * - a workflow may only use a server owned by its own organization
  * - stdio (a local process spawned in the worker) is reserved for the platform
  *   org; tenants may only use remote transports (sse, http)
- * - a tenant's remote URL must pass the SSRF guard (no internal addresses)
+ * - a remote URL must pass the outbound guard (no internal addresses), here
+ *   and on every transport request; only the platform org may reach a host
+ *   in `VORTEX_INTERNAL_HOST_WHITELIST`
  */
 
 import { and, eq } from "drizzle-orm";
@@ -23,6 +25,7 @@ import { assertSafeResolvedUrl } from "lib/ssrf";
 import { db, schema } from "../db";
 import { getMCPClient } from "./client";
 
+import type { OutboundOptions } from "lib/ssrf";
 import type { MCPServerConfig } from "./types";
 
 /** The subset of an `mcp_server` row the policy needs */
@@ -85,6 +88,7 @@ export function toMCPServerConfig(server: MCPServerRecord): MCPServerConfig {
   return {
     id: server.id,
     name: server.name,
+    organizationId: server.organizationId,
     transport: (server.transport as MCPServerConfig["transport"]) ?? "stdio",
     command: server.command ?? undefined,
     args: (server.args as string[]) ?? [],
@@ -107,7 +111,7 @@ export type MCPAccessDeps = {
     connect: (config: MCPServerConfig) => Promise<void>;
   };
   platformOrgId: string | undefined;
-  assertSafeUrl: (url: string) => Promise<unknown>;
+  assertSafeUrl: (url: string, options: OutboundOptions) => Promise<unknown>;
 };
 
 const loadServerFromDb = async (
@@ -171,11 +175,11 @@ export async function ensureMCPServerForOrg(
 
   if (deps.client.isConnected(serverId)) return;
 
-  const isPlatform =
-    !!deps.platformOrgId && server.organizationId === deps.platformOrgId;
-  if (!isPlatform && server.url) {
+  if (server.url) {
     try {
-      await deps.assertSafeUrl(server.url);
+      await deps.assertSafeUrl(server.url, {
+        organizationId: server.organizationId,
+      });
     } catch {
       throw new MCPError("MCP server URL is not allowed", { serverId });
     }

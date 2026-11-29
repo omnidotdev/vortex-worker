@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 // Scan interval for detecting new/removed sqs-triggered workflows (60s)
@@ -142,7 +143,10 @@ async function startSqsPoller(workflow: {
   definition: unknown;
   sqsConfig: SqsTriggerConfig;
 }): Promise<void> {
-  const adapter = new SqsAdapter(workflow.sqsConfig);
+  const adapter = new SqsAdapter({
+    ...workflow.sqsConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -163,6 +167,10 @@ async function startSqsPoller(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.sqsConfig.queueUrl, {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("SQS poller started", {

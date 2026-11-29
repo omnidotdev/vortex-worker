@@ -5,6 +5,7 @@ import {
 } from "@aws-sdk/client-sqs";
 
 import logger from "lib/logger";
+import { createVettedAgents } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
@@ -25,11 +26,21 @@ export class SqsAdapter implements EventAdapter {
 
   constructor(config: {
     queueUrl: string;
+    /** Org that owns the trigger, for the outbound guard */
+    organizationId?: string;
+
     region: string;
     batchSize?: number;
   }) {
     this.#config = config;
-    this.client = new SQSClient({ region: config.region });
+    // Outbound guard: the SDK sends to the queue URL's host, which the
+    // trigger vets; its sockets connect only to vetted addresses
+    this.client = new SQSClient({
+      region: config.region,
+      requestHandler: createVettedAgents({
+        organizationId: config.organizationId,
+      }),
+    });
   }
 
   onEvent(handler: (event: NormalizedEvent) => Promise<void>): void {

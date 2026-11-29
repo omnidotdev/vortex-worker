@@ -12,8 +12,10 @@ import { getDb } from "db";
 import { workflowRunTable, workflowTable } from "db/schema";
 import { eq } from "drizzle-orm";
 
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 import type { Workflow } from "db/schema";
@@ -149,7 +151,10 @@ async function startRedisConsumer(workflow: {
   definition: unknown;
   redisConfig: RedisTriggerConfig;
 }): Promise<void> {
-  const adapter = new RedisAdapter(workflow.redisConfig);
+  const adapter = new RedisAdapter({
+    ...workflow.redisConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -170,6 +175,16 @@ async function startRedisConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: a tenant must name its own Redis, which must not be an
+    // internal host. Only the platform org may fall back to the worker's own
+    // cache (CACHE_URL), whose channels carry other workspaces' traffic
+    if (workflow.redisConfig.url) {
+      await assertSafeEndpoint(workflow.redisConfig.url, {
+        organizationId: workflow.organizationId,
+      });
+    } else if (workflow.organizationId !== VORTEX_PLATFORM_ORG_ID) {
+      throw new Error("Redis trigger requires a url");
+    }
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("Redis consumer started", {
@@ -198,7 +213,10 @@ export async function buildActiveRedisAdapters(
     const redisConfig = extractRedisConfig(w.definition);
     if (!redisConfig) continue;
 
-    const adapter = new RedisAdapter(redisConfig);
+    const adapter = new RedisAdapter({
+      ...redisConfig,
+      organizationId: w.organizationId,
+    });
     result.set(w.id, adapter);
   }
 

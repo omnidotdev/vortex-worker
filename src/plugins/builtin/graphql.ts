@@ -4,7 +4,7 @@
  * GraphQL client operations for querying and mutating GraphQL APIs.
  */
 
-import { assertSafeResolvedUrl } from "lib/ssrf";
+import { guardedFetch } from "lib/ssrf";
 
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
@@ -134,7 +134,7 @@ const INTROSPECTION_QUERY = `
  */
 const query = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -167,15 +167,17 @@ const query = async (
     const timeoutId = setTimeout(() => controller.abort(), timeout);
 
     try {
-      // SSRF protection: validate the resolved endpoint before requesting
-      await assertSafeResolvedUrl(input.endpoint);
-
-      const response = await fetch(input.endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
+      // Outbound guard: vets and pins the resolved endpoint, re-vets redirects
+      const response = await guardedFetch(
+        input.endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+        { organizationId: context?.organizationId },
+      );
 
       clearTimeout(timeoutId);
 
@@ -235,7 +237,7 @@ const mutate = async (
  */
 const introspect = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -250,15 +252,16 @@ const introspect = async (
     if (input.bearerToken) {
       headers.Authorization = `Bearer ${input.bearerToken}`;
     }
-
-    // SSRF protection: validate the resolved endpoint before requesting
-    await assertSafeResolvedUrl(input.endpoint);
-
-    const response = await fetch(input.endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ query: INTROSPECTION_QUERY }),
-    });
+    // Outbound guard: vets and pins the resolved endpoint, re-vets redirects
+    const response = await guardedFetch(
+      input.endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ query: INTROSPECTION_QUERY }),
+      },
+      { organizationId: context?.organizationId },
+    );
 
     const result = (await response.json()) as {
       data?: { __schema: Record<string, unknown> };
@@ -322,7 +325,7 @@ const introspect = async (
  */
 const batch = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
@@ -349,15 +352,17 @@ const batch = async (
     const timeoutId = setTimeout(() => controller.abort(), timeout);
 
     try {
-      // SSRF protection: validate the resolved endpoint before requesting
-      await assertSafeResolvedUrl(input.endpoint);
-
-      const response = await fetch(input.endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
+      // Outbound guard: vets and pins the resolved endpoint, re-vets redirects
+      const response = await guardedFetch(
+        input.endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+        { organizationId: context?.organizationId },
+      );
 
       clearTimeout(timeoutId);
 

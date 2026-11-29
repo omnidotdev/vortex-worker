@@ -57,6 +57,15 @@ const VORTEX_CALLBACK_BASE_URL =
 // sandbox. Defaults to the seeded platform org so it works without extra config.
 const VORTEX_PLATFORM_ORG_ID =
   process.env.VORTEX_PLATFORM_ORG_ID ?? "33880602-cf32-4d8d-8db3-a4a9994c5d45";
+// Internal hosts that platform-org workflows and subscriptions may reach past
+// the outbound SSRF guard (comma-separated exact hostnames, e.g. an in-cluster
+// operator webhook). Never honored for tenant orgs
+const VORTEX_INTERNAL_HOST_WHITELIST = (
+  process.env.VORTEX_INTERNAL_HOST_WHITELIST ?? ""
+)
+  .split(",")
+  .map((host) => host.trim().toLowerCase().replace(/\.+$/, ""))
+  .filter(Boolean);
 // Synapse (Omni AI gateway), the default provider for agent and model steps.
 // Override only to point a self-hosted worker at its own gateway
 const SYNAPSE_BASE_URL =
@@ -162,6 +171,7 @@ export {
   VORTEX_API_URL,
   VORTEX_CALLBACK_BASE_URL,
   VORTEX_EXECUTOR,
+  VORTEX_INTERNAL_HOST_WHITELIST,
   VORTEX_PLATFORM_ORG_ID,
   VORTEX_PUBLIC_URL,
 };

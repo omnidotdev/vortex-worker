@@ -17,6 +17,7 @@ import {
 } from "./aiProvider";
 
 import type { PluginCallResult, PluginContext } from "../types";
+import type { ProviderFetch } from "./aiProvider";
 import type { BuiltinPlugin } from "./types";
 
 type AgentInput = {
@@ -77,6 +78,7 @@ const canonicalBaseUrl = (provider: string): string | undefined =>
     : VENDOR_BASE_URLS[provider];
 
 async function callLLMWithTools(
+  send: ProviderFetch,
   provider: string,
   apiKey: string,
   baseUrl: string,
@@ -104,7 +106,7 @@ async function callLLMWithTools(
     ...(tools.length > 0 && { tools }),
   };
 
-  const response = await fetch(url, {
+  const response = await send(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
@@ -188,7 +190,7 @@ const executeAgent = async (
       };
     }
 
-    const { apiKey, baseUrl } = credential;
+    const { apiKey, baseUrl, send } = credential;
 
     const mcpClient = getMCPClient();
 
@@ -240,6 +242,7 @@ const executeAgent = async (
       iterations = i + 1;
 
       const response = await callLLMWithTools(
+        send,
         provider,
         apiKey,
         baseUrl,

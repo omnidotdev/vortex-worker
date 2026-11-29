@@ -10,6 +10,7 @@ import { VORTEX_API_URL, VORTEX_PUBLIC_URL } from "lib/config/env.config";
 import logger from "lib/logger";
 import { withRetry } from "lib/retry";
 import { withCircuitBreaker } from "./circuit-breaker";
+import { assertSafeConnectorTargets } from "./outboundTargets";
 import { getConnector, loadConnector } from "./registry";
 
 import type { Store, StoreScope } from "@activepieces/pieces-framework";
@@ -266,6 +267,11 @@ export async function executeConnectorAction(
       };
     }
 
+    // Outbound guard: refuse internal targets before the piece connects
+    await assertSafeConnectorTargets(inputs, auth, {
+      organizationId: pluginContext?.organizationId,
+    });
+
     // Build connector context
     const connectorContext: ConnectorContext = {
       workflowId: pluginContext?.workflowId ?? "unknown",
@@ -354,6 +360,11 @@ export async function executeConnectorTrigger(
         durationMs: performance.now() - startTime,
       };
     }
+
+    // Outbound guard: refuse internal targets before the piece connects
+    await assertSafeConnectorTargets(inputs, auth, {
+      organizationId: pluginContext?.organizationId,
+    });
 
     // Build context similar to actions
     const connectorContext: ConnectorContext = {

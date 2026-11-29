@@ -1,13 +1,20 @@
+import { Socket } from "node:net";
+
 import { Client } from "pg";
 
 import logger from "lib/logger";
+import { createVettingLookup } from "lib/ssrf";
 
+import type { TcpSocketConnectOpts } from "node:net";
 import type { EventAdapter, NormalizedEvent } from "./types";
 
 type CdcOperation = "insert" | "update" | "delete";
 
 type CdcAdapterConfig = {
   connectionString: string;
+  /** Org that owns the trigger, for the outbound guard */
+  organizationId?: string;
+
   tables: string[];
   operations?: CdcOperation[];
   intervalMs?: number;
@@ -58,8 +65,24 @@ export class CdcAdapter implements EventAdapter {
       trackingColumn: config.trackingColumn ?? "updated_at",
     };
 
+    const lookup = createVettingLookup({
+      organizationId: config.organizationId,
+    });
     this.client = new Client({
       connectionString: this.#config.connectionString,
+      // Outbound guard: node-postgres connects with `socket.connect(port,
+      // host)`, so wrap it to pass a vetted lookup on every connect
+      stream: () => {
+        const socket = new Socket();
+        const connect = socket.connect.bind(socket) as (
+          options: TcpSocketConnectOpts,
+        ) => Socket;
+        (socket as unknown as { connect: unknown }).connect = (
+          port: number,
+          host: string,
+        ) => connect({ port, host, lookup });
+        return socket;
+      },
     });
   }
 

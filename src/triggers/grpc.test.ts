@@ -94,6 +94,7 @@ mock.module("billing/runCap", () => ({
 mock.module("lib/logger", () => ({
   default: {
     info: mock(() => undefined),
+    debug: mock(() => undefined),
     warn: mock(() => undefined),
     error: mock(() => undefined),
   },
