@@ -1,9 +1,12 @@
 import logger from "lib/logger";
+import { vetWebSocketUrl } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
 type WebSocketAdapterConfig = {
   url: string;
+  /** Org that owns the WebSocket workflow, for the outbound guard */
+  organizationId?: string;
   messageFormat?: "json" | "text";
   heartbeatIntervalMs?: number;
   authHeaders?: Record<string, string>;
@@ -24,15 +27,27 @@ export class WebSocketAdapter implements EventAdapter {
   private reconnectAttempts = 0;
 
   #config: Required<
-    Omit<WebSocketAdapterConfig, "authHeaders" | "initMessage">
+    Omit<
+      WebSocketAdapterConfig,
+      "authHeaders" | "initMessage" | "organizationId"
+    >
   > & {
+    organizationId?: string;
     authHeaders?: Record<string, string>;
     initMessage?: unknown;
   };
 
-  constructor(config: WebSocketAdapterConfig) {
+  /** Outbound guard, injectable for tests */
+  #vet: typeof vetWebSocketUrl;
+
+  constructor(
+    config: WebSocketAdapterConfig,
+    deps: { vet?: typeof vetWebSocketUrl } = {},
+  ) {
+    this.#vet = deps.vet ?? vetWebSocketUrl;
     this.#config = {
       url: config.url,
+      organizationId: config.organizationId,
       messageFormat: config.messageFormat ?? "json",
       heartbeatIntervalMs: config.heartbeatIntervalMs ?? 30_000,
       authHeaders: config.authHeaders,
@@ -52,16 +67,21 @@ export class WebSocketAdapter implements EventAdapter {
     return this.#connect();
   }
 
-  #connect(): Promise<void> {
+  async #connect(): Promise<void> {
+    // Outbound guard on every (re)connect: the resolved address is vetted and
+    // the socket pinned to it (Host and TLS SNI keep the original name)
+    const target = await this.#vet(this.#config.url, {
+      organizationId: this.#config.organizationId,
+    });
+
     return new Promise((resolve, reject) => {
       try {
-        // Bun's WebSocket accepts headers in the second arg at runtime,
-        // but the TS type only allows string | string[], so we cast
-        this.ws = this.#config.authHeaders
-          ? new WebSocket(this.#config.url, {
-              headers: this.#config.authHeaders,
-            } as unknown as string)
-          : new WebSocket(this.#config.url);
+        // Bun's WebSocket accepts headers and tls in the second arg at
+        // runtime, but the TS type only allows string | string[], so we cast
+        this.ws = new WebSocket(target.url, {
+          headers: { ...this.#config.authHeaders, ...target.headers },
+          ...(target.tls && { tls: target.tls }),
+        } as unknown as string);
 
         this.ws.addEventListener("open", () => {
           this.reconnectAttempts = 0;
@@ -120,26 +140,35 @@ export class WebSocketAdapter implements EventAdapter {
         this.ws.addEventListener("close", () => {
           this.#clearHeartbeat();
 
-          if (
-            this.running &&
-            this.reconnectAttempts < this.#config.maxReconnectAttempts
-          ) {
-            this.reconnectAttempts++;
-            this.reconnectTimer = setTimeout(() => {
-              this.#connect().catch((err) => {
-                logger.error("WebSocket reconnect failed", {
-                  url: this.#config.url,
-                  attempt: this.reconnectAttempts,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              });
-            }, this.#config.reconnectDelayMs);
-          }
+          this.#scheduleReconnect();
         });
       } catch (err) {
         reject(err);
       }
     });
+  }
+
+  /**
+   * Schedule one reconnect attempt. A failed attempt (the guard refusing the
+   * target, or the socket failing before it opens, which fires no close)
+   * schedules the next one, so a transient refusal cannot kill the trigger
+   */
+  #scheduleReconnect(): void {
+    if (!this.running || this.reconnectTimer) return;
+    if (this.reconnectAttempts >= this.#config.maxReconnectAttempts) return;
+
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.#connect().catch((err) => {
+        logger.error("WebSocket reconnect failed", {
+          url: this.#config.url,
+          attempt: this.reconnectAttempts,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        this.#scheduleReconnect();
+      });
+    }, this.#config.reconnectDelayMs);
   }
 
   #clearHeartbeat(): void {

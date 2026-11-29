@@ -7,7 +7,14 @@
  */
 
 import { cacheClient } from "lib/cache";
-import { assertSafeHost } from "lib/ssrf";
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
+import {
+  assertSafeEndpoint,
+  createVettedAgents,
+  createVettingLookup,
+  vetHost,
+  vetUrl,
+} from "lib/ssrf";
 
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
@@ -34,6 +41,11 @@ interface QueueMessage {
 interface QueueInput {
   /** Queue name */
   queueName: string;
+  /**
+   * Executing workflow's org, set from the plugin context by the action
+   * handlers (never from step inputs)
+   */
+  organizationId?: string;
   /** Queue provider */
   provider?: QueueProvider;
   /** Provider-specific configuration */
@@ -79,17 +91,22 @@ interface QueueProviderImpl {
 
 const memoryQueues = new Map<string, QueueMessage[]>();
 
+/** Memory queues are per org: the worker process is shared by every org */
+const memoryKey = (input: QueueInput): string =>
+  `${input.organizationId ?? ""}\u0000${input.queueName}`;
+
 const memoryProvider: QueueProviderImpl = {
   async push(input) {
     const startTime = performance.now();
     try {
       const { queueName, message, priority = 0, delayMs = 0 } = input;
+      const key = memoryKey(input);
 
-      if (!memoryQueues.has(queueName)) {
-        memoryQueues.set(queueName, []);
+      if (!memoryQueues.has(key)) {
+        memoryQueues.set(key, []);
       }
 
-      const queue = memoryQueues.get(queueName)!;
+      const queue = memoryQueues.get(key)!;
 
       const queueMessage: QueueMessage = {
         id: `msg_${crypto.randomUUID()}`,
@@ -127,8 +144,7 @@ const memoryProvider: QueueProviderImpl = {
   async pull(input) {
     const startTime = performance.now();
     try {
-      const { queueName } = input;
-      const queue = memoryQueues.get(queueName);
+      const queue = memoryQueues.get(memoryKey(input));
 
       if (!queue || queue.length === 0) {
         return {
@@ -172,8 +188,7 @@ const memoryProvider: QueueProviderImpl = {
   async peek(input) {
     const startTime = performance.now();
     try {
-      const { queueName } = input;
-      const queue = memoryQueues.get(queueName);
+      const queue = memoryQueues.get(memoryKey(input));
 
       if (!queue || queue.length === 0) {
         return {
@@ -229,7 +244,7 @@ const memoryProvider: QueueProviderImpl = {
 
   async length(input) {
     const startTime = performance.now();
-    const queue = memoryQueues.get(input.queueName);
+    const queue = memoryQueues.get(memoryKey(input));
     return {
       success: true,
       output: { length: queue?.length ?? 0 },
@@ -250,36 +265,76 @@ interface ValkeyConfig {
 
 /**
  * Get a cache client for queue operations.
- * Use the centralized client when no explicit config is given,
- * otherwise create a per-operation connection.
+ *
+ * The worker's shared cache holds every org's keys under `queue:<name>`, so
+ * only the platform org may use it. Every other org must name its own Valkey,
+ * whose host is vetted and pinned: the client connects (and reconnects) to the
+ * vetted IP, so a later DNS change cannot retarget it
  */
-async function getCacheForQueue(config: ValkeyConfig | undefined): Promise<{
+async function getCacheForQueue(
+  config: ValkeyConfig | undefined,
+  organizationId: string | undefined,
+): Promise<{
   // biome-ignore lint/suspicious/noExplicitAny: iovalkey types vary
   client: any;
   needsCleanup: boolean;
 }> {
-  // Use centralized client when no explicit config is provided
-  if (!config?.url && !config?.host && !config?.password && cacheClient) {
-    return { client: cacheClient, needsCleanup: false };
+  const guard = { organizationId };
+
+  if (!config?.url && !config?.host) {
+    const isPlatform =
+      !!organizationId && organizationId === VORTEX_PLATFORM_ORG_ID;
+    if (isPlatform && cacheClient && !config?.password) {
+      return { client: cacheClient, needsCleanup: false };
+    }
+    throw new Error("Valkey queue requires a url or host in providerConfig");
   }
 
-  // SSRF protection: reject connections to private/internal hosts for
-  // caller-supplied config before opening the connection
-  const targetHost = config?.url ? new URL(config.url).hostname : config?.host;
-  if (targetHost) {
-    await assertSafeHost(targetHost);
+  let target: {
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    db: number;
+    tls: boolean;
+  };
+  if (config.url) {
+    const url = new URL(config.url);
+    if (url.protocol !== "redis:" && url.protocol !== "rediss:") {
+      throw new Error("Valkey url must use redis:// or rediss://");
+    }
+    target = {
+      host: url.hostname,
+      port: Number(url.port) || 6379,
+      username: url.username ? decodeURIComponent(url.username) : undefined,
+      password: url.password
+        ? decodeURIComponent(url.password)
+        : config.password,
+      db: Number(url.pathname.slice(1)) || config.db || 0,
+      tls: url.protocol === "rediss:",
+    };
+  } else {
+    target = {
+      host: config.host as string,
+      port: config.port ?? 6379,
+      password: config.password,
+      db: config.db ?? 0,
+      tls: false,
+    };
   }
 
-  // Create per-operation connection for explicit config
+  // Outbound guard: refuse internal hosts, then pin to the vetted IP
+  const vetted = await vetHost(target.host, guard);
+
   const { Redis } = await import("iovalkey");
-  const client = config?.url
-    ? new Redis(config.url)
-    : new Redis({
-        host: config?.host ?? "localhost",
-        port: config?.port ?? 6379,
-        password: config?.password,
-        db: config?.db ?? 0,
-      });
+  const client = new Redis({
+    host: vetted.address ?? vetted.hostname,
+    port: target.port,
+    username: target.username,
+    password: target.password,
+    db: target.db,
+    ...(target.tls && { tls: { servername: vetted.hostname } }),
+  });
 
   return { client, needsCleanup: true };
 }
@@ -289,7 +344,10 @@ const valkeyProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as ValkeyConfig | undefined;
-      const { client, needsCleanup } = await getCacheForQueue(config);
+      const { client, needsCleanup } = await getCacheForQueue(
+        config,
+        input.organizationId,
+      );
 
       try {
         const messageId = `msg_${crypto.randomUUID()}`;
@@ -337,7 +395,10 @@ const valkeyProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as ValkeyConfig | undefined;
-      const { client, needsCleanup } = await getCacheForQueue(config);
+      const { client, needsCleanup } = await getCacheForQueue(
+        config,
+        input.organizationId,
+      );
 
       try {
         const now = Date.now();
@@ -393,7 +454,10 @@ const valkeyProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as ValkeyConfig | undefined;
-      const { client, needsCleanup } = await getCacheForQueue(config);
+      const { client, needsCleanup } = await getCacheForQueue(
+        config,
+        input.organizationId,
+      );
 
       try {
         const now = Date.now();
@@ -468,7 +532,10 @@ const valkeyProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as ValkeyConfig | undefined;
-      const { client, needsCleanup } = await getCacheForQueue(config);
+      const { client, needsCleanup } = await getCacheForQueue(
+        config,
+        input.organizationId,
+      );
 
       try {
         const length = await client.zcard(`queue:${input.queueName}`);
@@ -499,6 +566,31 @@ interface SQSConfig {
   secretAccessKey?: string;
 }
 
+/**
+ * SQS client config with the outbound guard applied. The SDK sends to the
+ * queue URL's host (`useQueueUrlAsEndpoint`), so that URL is vetted, and the
+ * SDK's sockets connect only to vetted addresses
+ */
+const sqsClientConfig = async (
+  config: SQSConfig,
+  queueUrl: string,
+  organizationId: string | undefined,
+) => {
+  const guard = { organizationId };
+  await vetUrl(queueUrl, guard);
+  return {
+    region: config.region ?? "us-east-1",
+    requestHandler: createVettedAgents(guard),
+    ...(config.accessKeyId &&
+      config.secretAccessKey && {
+        credentials: {
+          accessKeyId: config.accessKeyId,
+          secretAccessKey: config.secretAccessKey,
+        },
+      }),
+  };
+};
+
 // Track receipt handles for ack/nack
 const sqsReceiptHandles = new Map<string, string>();
 
@@ -519,16 +611,9 @@ const sqsProvider: QueueProviderImpl = {
         "@aws-sdk/client-sqs"
       );
 
-      const client = new SQSClient({
-        region: config.region ?? "us-east-1",
-        ...(config.accessKeyId &&
-          config.secretAccessKey && {
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-          }),
-      });
+      const client = new SQSClient(
+        await sqsClientConfig(config, config.queueUrl, input.organizationId),
+      );
 
       const result = await client.send(
         new SendMessageCommand({
@@ -571,16 +656,9 @@ const sqsProvider: QueueProviderImpl = {
         "@aws-sdk/client-sqs"
       );
 
-      const client = new SQSClient({
-        region: config.region ?? "us-east-1",
-        ...(config.accessKeyId &&
-          config.secretAccessKey && {
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-          }),
-      });
+      const client = new SQSClient(
+        await sqsClientConfig(config, config.queueUrl, input.organizationId),
+      );
 
       const result = await client.send(
         new ReceiveMessageCommand({
@@ -663,16 +741,9 @@ const sqsProvider: QueueProviderImpl = {
         "@aws-sdk/client-sqs"
       );
 
-      const client = new SQSClient({
-        region: config.region ?? "us-east-1",
-        ...(config.accessKeyId &&
-          config.secretAccessKey && {
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-          }),
-      });
+      const client = new SQSClient(
+        await sqsClientConfig(config, config.queueUrl, input.organizationId),
+      );
 
       await client.send(
         new DeleteMessageCommand({
@@ -716,16 +787,9 @@ const sqsProvider: QueueProviderImpl = {
         "@aws-sdk/client-sqs"
       );
 
-      const client = new SQSClient({
-        region: config.region ?? "us-east-1",
-        ...(config.accessKeyId &&
-          config.secretAccessKey && {
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-          }),
-      });
+      const client = new SQSClient(
+        await sqsClientConfig(config, config.queueUrl, input.organizationId),
+      );
 
       // Set visibility to 0 to make message immediately visible again
       await client.send(
@@ -768,16 +832,9 @@ const sqsProvider: QueueProviderImpl = {
         "@aws-sdk/client-sqs"
       );
 
-      const client = new SQSClient({
-        region: config.region ?? "us-east-1",
-        ...(config.accessKeyId &&
-          config.secretAccessKey && {
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-          }),
-      });
+      const client = new SQSClient(
+        await sqsClientConfig(config, config.queueUrl, input.organizationId),
+      );
 
       const result = await client.send(
         new GetQueueAttributesCommand({
@@ -817,18 +874,32 @@ interface RabbitMQConfig {
   vhost?: string;
 }
 
+/**
+ * Connect to a workflow's RabbitMQ with the outbound guard applied: the
+ * broker host is vetted (an unset host defaults to localhost, which is
+ * refused) and the socket connects only to a vetted address
+ */
+const connectRabbitMQ = async (
+  config: RabbitMQConfig | undefined,
+  organizationId: string | undefined,
+) => {
+  const guard = { organizationId };
+  const url =
+    config?.url ??
+    `amqp://${encodeURIComponent(config?.username ?? "guest")}:${encodeURIComponent(config?.password ?? "guest")}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
+
+  await assertSafeEndpoint(url, guard);
+
+  const amqp = await import("amqplib");
+  return amqp.connect(url, { lookup: createVettingLookup(guard) });
+};
+
 const rabbitmqProvider: QueueProviderImpl = {
   async push(input) {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as RabbitMQConfig | undefined;
-      const amqp = await import("amqplib");
-
-      const url =
-        config?.url ??
-        `amqp://${config?.username ?? "guest"}:${config?.password ?? "guest"}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
-
-      const connection = await amqp.connect(url);
+      const connection = await connectRabbitMQ(config, input.organizationId);
       const channel = await connection.createChannel();
 
       try {
@@ -868,13 +939,7 @@ const rabbitmqProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as RabbitMQConfig | undefined;
-      const amqp = await import("amqplib");
-
-      const url =
-        config?.url ??
-        `amqp://${config?.username ?? "guest"}:${config?.password ?? "guest"}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
-
-      const connection = await amqp.connect(url);
+      const connection = await connectRabbitMQ(config, input.organizationId);
       const channel = await connection.createChannel();
 
       try {
@@ -927,13 +992,7 @@ const rabbitmqProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as RabbitMQConfig | undefined;
-      const amqp = await import("amqplib");
-
-      const url =
-        config?.url ??
-        `amqp://${config?.username ?? "guest"}:${config?.password ?? "guest"}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
-
-      const connection = await amqp.connect(url);
+      const connection = await connectRabbitMQ(config, input.organizationId);
       const channel = await connection.createChannel();
 
       try {
@@ -985,13 +1044,7 @@ const rabbitmqProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as RabbitMQConfig | undefined;
-      const amqp = await import("amqplib");
-
-      const url =
-        config?.url ??
-        `amqp://${config?.username ?? "guest"}:${config?.password ?? "guest"}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
-
-      const connection = await amqp.connect(url);
+      const connection = await connectRabbitMQ(config, input.organizationId);
       const channel = await connection.createChannel();
 
       try {
@@ -1042,13 +1095,7 @@ const rabbitmqProvider: QueueProviderImpl = {
     const startTime = performance.now();
     try {
       const config = input.providerConfig as RabbitMQConfig | undefined;
-      const amqp = await import("amqplib");
-
-      const url =
-        config?.url ??
-        `amqp://${config?.username ?? "guest"}:${config?.password ?? "guest"}@${config?.host ?? "localhost"}:${config?.port ?? 5672}/${config?.vhost ?? ""}`;
-
-      const connection = await amqp.connect(url);
+      const connection = await connectRabbitMQ(config, input.organizationId);
       const channel = await connection.createChannel();
 
       try {
@@ -1090,11 +1137,17 @@ const getProvider = (providerName?: QueueProvider): QueueProviderImpl => {
 
 // Action handlers
 
+/** Step inputs plus the executing org, which a step can never override */
+const withOrg = <T extends QueueInput>(
+  inputs: Record<string, unknown>,
+  context?: PluginContext,
+): T => ({ ...inputs, organizationId: context?.organizationId }) as T;
+
 const push = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueuePushInput;
+  const input = withOrg<QueuePushInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }
@@ -1103,9 +1156,9 @@ const push = async (
 
 const pull = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueuePullInput;
+  const input = withOrg<QueuePullInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }
@@ -1114,9 +1167,9 @@ const pull = async (
 
 const peek = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueuePullInput;
+  const input = withOrg<QueuePullInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }
@@ -1125,9 +1178,9 @@ const peek = async (
 
 const ack = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueueAckInput;
+  const input = withOrg<QueueAckInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }
@@ -1139,9 +1192,9 @@ const ack = async (
 
 const nack = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueueAckInput;
+  const input = withOrg<QueueAckInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }
@@ -1153,9 +1206,9 @@ const nack = async (
 
 const length = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
-  const input = inputs as unknown as QueueInput;
+  const input = withOrg<QueueInput>(inputs, context);
   if (!input.queueName) {
     return { success: false, error: "Queue name is required", durationMs: 0 };
   }

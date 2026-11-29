@@ -6,7 +6,7 @@
 
 import { RUN_LIMIT_REACHED_MESSAGE } from "billing/runAdmission";
 import { admitRuns } from "billing/runCap";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { createWorkflowRun } from "../../db/runLogger";
@@ -46,13 +46,22 @@ const executeSubworkflow = async (
       };
     }
 
-    // Look up the target workflow by ID
+    // A workflow may only start workflows of its own org; another org's id
+    // reads as not found so ids of other orgs are not confirmed
+    const organizationId = context?.organizationId;
     const db = getDb();
-    const [targetWorkflow] = await db
-      .select()
-      .from(workflowTable)
-      .where(eq(workflowTable.id, workflowId))
-      .limit(1);
+    const [targetWorkflow] = organizationId
+      ? await db
+          .select()
+          .from(workflowTable)
+          .where(
+            and(
+              eq(workflowTable.id, workflowId),
+              eq(workflowTable.organizationId, organizationId),
+            ),
+          )
+          .limit(1)
+      : [];
 
     if (!targetWorkflow) {
       return {

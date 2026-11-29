@@ -179,7 +179,10 @@ export const fnInvokeWorkflow = CreateTaskWorkflow({
 
       const host = getPluginHost();
 
-      // Load (or reuse cached) WASM module
+      // Load (or reuse cached) WASM module. No org is passed on purpose: the
+      // payload's org comes from an event any internal caller can push, so
+      // the module URL always gets the tenant outbound rules (never the
+      // platform whitelist)
       const plugin = await host.load({
         id: `fn-${fnId}`,
         name: `function-${fnId}`,

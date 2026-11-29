@@ -1,5 +1,7 @@
 import { Kafka } from "kafkajs";
 
+import { connectVettedSocket } from "lib/ssrf";
+
 import type { Consumer, EachMessagePayload } from "kafkajs";
 import type { EventAdapter, NormalizedEvent } from "./types";
 
@@ -13,6 +15,7 @@ export class KafkaAdapter implements EventAdapter {
 
   #config: {
     brokers: string[];
+    organizationId?: string;
     topic: string;
     groupId: string;
     fromBeginning?: boolean;
@@ -20,6 +23,9 @@ export class KafkaAdapter implements EventAdapter {
 
   constructor(config: {
     brokers: string[];
+    /** Org that owns the trigger, for the outbound guard */
+    organizationId?: string;
+
     topic: string;
     groupId: string;
     fromBeginning?: boolean;
@@ -28,6 +34,16 @@ export class KafkaAdapter implements EventAdapter {
     this.kafka = new Kafka({
       clientId: "vortex-worker",
       brokers: config.brokers,
+      // Outbound guard: every broker socket, including brokers the cluster
+      // advertises in its metadata later, connects only to a vetted address
+      socketFactory: ({ host, port, ssl, onConnect }) => {
+        const socket = connectVettedSocket(
+          { host, port, tls: ssl, onConnect },
+          { organizationId: config.organizationId },
+        );
+        socket.setKeepAlive(true, 60_000);
+        return socket;
+      },
     });
     this.consumer = this.kafka.consumer({ groupId: config.groupId });
   }

@@ -71,6 +71,9 @@ export class HatchetExecutor implements WorkflowExecutor {
     await getHatchet().event.push("workflow:execute", {
       workflowId,
       runId,
+      ...(options?.organizationId && {
+        organizationId: options.organizationId,
+      }),
       triggerData: triggerData || {},
       definition,
     });

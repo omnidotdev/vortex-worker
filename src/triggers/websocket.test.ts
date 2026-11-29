@@ -54,6 +54,7 @@ mock.module("billing/runCap", () => ({
 mock.module("lib/logger", () => ({
   default: {
     info: mock(() => {}),
+    debug: mock(() => {}),
     warn: mock(() => {}),
     error: mock(() => {}),
   },

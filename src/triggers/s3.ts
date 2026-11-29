@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 // Scan interval for detecting new/removed s3-triggered workflows (60s)
@@ -154,7 +155,10 @@ async function startS3Poller(workflow: {
   definition: unknown;
   s3Config: S3TriggerConfig;
 }): Promise<void> {
-  const adapter = new S3Adapter(workflow.s3Config);
+  const adapter = new S3Adapter({
+    ...workflow.s3Config,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -175,6 +179,12 @@ async function startS3Poller(workflow: {
   });
 
   try {
+    // Outbound guard: a custom endpoint must not be an internal host
+    if (workflow.s3Config.endpoint) {
+      await assertSafeEndpoint(workflow.s3Config.endpoint, {
+        organizationId: workflow.organizationId,
+      });
+    }
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("S3 poller started", {

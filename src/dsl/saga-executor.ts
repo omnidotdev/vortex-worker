@@ -11,6 +11,7 @@ import { eq } from "drizzle-orm";
 
 import { ExecutionError, TimeoutError } from "lib/errors";
 import logger from "lib/logger";
+import { guardedFetch } from "lib/ssrf";
 import { getDb } from "../db";
 import { sagaRunTable, sagaStepLogTable } from "../db/schema";
 import { publish } from "../events/publisher";
@@ -80,15 +81,20 @@ async function executeSagaAction(
           throw new ExecutionError("Saga HTTP action requires `url`");
         }
 
-        const response = await fetch(action.url, {
-          method: action.method || "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...action.headers,
+        // Outbound guard: vets and pins the resolved address, re-vets redirects
+        const response = await guardedFetch(
+          action.url,
+          {
+            method: action.method || "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...action.headers,
+            },
+            body: action.body ? JSON.stringify(action.body) : undefined,
+            signal: controller.signal,
           },
-          body: action.body ? JSON.stringify(action.body) : undefined,
-          signal: controller.signal,
-        });
+          { organizationId: ctx.organizationId },
+        );
 
         if (!response.ok) {
           const text = await response.text().catch(() => "");

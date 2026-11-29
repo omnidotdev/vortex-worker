@@ -4,6 +4,8 @@
  * Cloud storage abstraction for S3, GCS, Azure Blob, and local filesystem.
  */
 
+import { assertSafeResolvedUrl, createVettedAgents } from "lib/ssrf";
+
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
 
@@ -14,6 +16,11 @@ type StorageProvider = "s3" | "gcs" | "azure" | "local";
 interface StorageConfig {
   /** Provider type */
   provider: StorageProvider;
+  /**
+   * Executing workflow's org, set from the plugin context by the action
+   * handlers (never from step inputs)
+   */
+  organizationId?: string;
   /** Bucket/container name (not needed for local) */
   bucket?: string;
   /** Region (for S3) */
@@ -110,11 +117,17 @@ interface HeadInput extends StorageConfig {
  * Get S3 client (dynamic import to avoid bundling when not used).
  */
 const getS3Client = async (config: StorageConfig) => {
+  // Outbound guard: a custom endpoint must not be an internal host, and the
+  // SDK's sockets connect only to vetted addresses
+  const guard = { organizationId: config.organizationId };
+  if (config.endpoint) await assertSafeResolvedUrl(config.endpoint, guard);
+
   const { S3Client } = await import("@aws-sdk/client-s3");
 
   return new S3Client({
     region: config.region ?? "us-east-1",
     endpoint: config.endpoint,
+    requestHandler: createVettedAgents(guard),
     credentials: config.accessKeyId
       ? {
           accessKeyId: config.accessKeyId,
@@ -130,12 +143,15 @@ const getS3Client = async (config: StorageConfig) => {
  */
 const upload = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as UploadInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as UploadInput;
 
     if (input.provider === "local") {
       const { mkdir, writeFile } = await import("node:fs/promises");
@@ -221,12 +237,15 @@ const upload = async (
  */
 const download = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as DownloadInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as DownloadInput;
 
     if (input.provider === "local") {
       const { readFile } = await import("node:fs/promises");
@@ -332,12 +351,15 @@ const download = async (
  */
 const list = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as ListInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as ListInput;
 
     if (input.provider === "local") {
       const { readdir, stat } = await import("node:fs/promises");
@@ -425,12 +447,15 @@ const list = async (
  */
 const remove = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as DeleteInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as DeleteInput;
     const keys = Array.isArray(input.keys) ? input.keys : [input.keys];
 
     if (input.provider === "local") {
@@ -499,12 +524,15 @@ const remove = async (
  */
 const copy = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as CopyInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as CopyInput;
 
     if (input.provider === "local") {
       const { copyFile, mkdir } = await import("node:fs/promises");
@@ -571,12 +599,15 @@ const copy = async (
  */
 const presign = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as PresignInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as PresignInput;
 
     if (input.provider === "s3") {
       const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
@@ -625,12 +656,15 @@ const presign = async (
  */
 const exists = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as ExistsInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as ExistsInput;
 
     if (input.provider === "local") {
       const { access } = await import("node:fs/promises");
@@ -697,12 +731,15 @@ const exists = async (
  */
 const head = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
 
   try {
-    const input = inputs as unknown as HeadInput;
+    const input = {
+      ...inputs,
+      organizationId: context?.organizationId,
+    } as unknown as HeadInput;
 
     if (input.provider === "local") {
       const { stat } = await import("node:fs/promises");

@@ -11,7 +11,7 @@ import { and, eq, lte } from "drizzle-orm";
 import jsonata from "jsonata";
 
 import logger from "lib/logger";
-import { isBlockedUrl } from "lib/ssrf";
+import { guardedFetch } from "lib/ssrf";
 
 import type { EventSubscription } from "db/schema";
 import type { OmniEvent } from "./types";
@@ -123,30 +123,24 @@ const deliverToSubscription = async (
     if (!payloadStr) throw new Error("Failed to build delivery payload");
     const hex = await signPayload(subscription.hmacSecret, payloadStr);
 
-    // Defense-in-depth: validate URL scheme and target before delivery
-    const targetUrl = new URL(subscription.targetUrl);
-    if (targetUrl.protocol !== "https:" && targetUrl.protocol !== "http:") {
-      throw new Error(
-        `Blocked delivery to unsupported scheme: ${targetUrl.protocol}`,
-      );
-    }
-    if (isBlockedUrl(targetUrl)) {
-      throw new Error(
-        `Blocked delivery to private/internal address: ${targetUrl.hostname}`,
-      );
-    }
-
-    const response = await fetch(subscription.targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [subscription.signatureHeader]: hex,
-        "X-Vortex-Event-Type": event.type,
-        "X-Vortex-Delivery-Id": deliveryId,
+    // Outbound guard: http(s) only, resolved address vetted and pinned,
+    // redirects re-vetted. Only platform subscriptions may use the internal
+    // host whitelist
+    const response = await guardedFetch(
+      subscription.targetUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [subscription.signatureHeader]: hex,
+          "X-Vortex-Event-Type": event.type,
+          "X-Vortex-Delivery-Id": deliveryId,
+        },
+        body: payloadStr,
+        signal: AbortSignal.timeout(10000),
       },
-      body: payloadStr,
-      signal: AbortSignal.timeout(10000),
-    });
+      { organizationId: subscription.organizationId },
+    );
 
     if (response.ok) {
       await db.insert(subscriptionDeliveryTable).values({
@@ -291,30 +285,22 @@ const startRetryPoller = (): ReturnType<typeof setInterval> => {
               });
           const hex = await signPayload(subscription.hmacSecret, payloadStr);
 
-          // Defense-in-depth: validate URL scheme and target before retry delivery
-          const retryUrl = new URL(subscription.targetUrl);
-          if (retryUrl.protocol !== "https:" && retryUrl.protocol !== "http:") {
-            throw new Error(
-              `Blocked delivery to unsupported scheme: ${retryUrl.protocol}`,
-            );
-          }
-          if (isBlockedUrl(retryUrl)) {
-            throw new Error(
-              `Blocked delivery to private/internal address: ${retryUrl.hostname}`,
-            );
-          }
-
-          const response = await fetch(subscription.targetUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              [subscription.signatureHeader]: hex,
-              "X-Vortex-Event-Type": delivery.eventType,
-              "X-Vortex-Delivery-Id": `retry-${delivery.id}`,
+          // Outbound guard, same as the first attempt
+          const response = await guardedFetch(
+            subscription.targetUrl,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                [subscription.signatureHeader]: hex,
+                "X-Vortex-Event-Type": delivery.eventType,
+                "X-Vortex-Delivery-Id": `retry-${delivery.id}`,
+              },
+              body: payloadStr,
+              signal: AbortSignal.timeout(10000),
             },
-            body: payloadStr,
-            signal: AbortSignal.timeout(10000),
-          });
+            { organizationId: subscription.organizationId },
+          );
 
           if (response.ok) {
             await db

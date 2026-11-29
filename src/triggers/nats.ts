@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 import type { Workflow } from "db/schema";
@@ -160,6 +161,10 @@ async function startNatsConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.natsConfig.servers, {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("NATS consumer started", {

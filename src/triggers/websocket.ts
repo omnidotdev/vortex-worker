@@ -144,7 +144,10 @@ async function startWebSocketConnection(workflow: {
   definition: unknown;
   wsConfig: WebSocketTriggerConfig;
 }): Promise<void> {
-  const adapter = new WebSocketAdapter(workflow.wsConfig);
+  const adapter = new WebSocketAdapter({
+    ...workflow.wsConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -193,7 +196,10 @@ export async function buildActiveWebSocketAdapters(
     const wsConfig = extractWebSocketConfig(w.definition);
     if (!wsConfig) continue;
 
-    const adapter = new WebSocketAdapter(wsConfig);
+    const adapter = new WebSocketAdapter({
+      ...wsConfig,
+      organizationId: w.organizationId,
+    });
     result.set(w.id, adapter);
   }
 

@@ -19,7 +19,6 @@ import { HATCHET_CLIENT_TOKEN } from "lib/config/env.config";
 import { getHatchet } from "lib/hatchet";
 import { inspectHatchetToken } from "lib/hatchetToken";
 import logger from "lib/logger";
-import { executeStep } from "./dsl/executor";
 import EventsConsumer from "./events/consumer";
 import OutboxSweeper from "./events/outbox";
 import { closePublisher, initPublisher } from "./events/publisher";
@@ -70,7 +69,6 @@ import { searchBootstrapWorkflow } from "./workflows/searchBootstrap.workflow";
 import { tierSyncWorkflow } from "./workflows/tierSync.workflow";
 import { tokenRefreshWorkflow } from "./workflows/tokenRefresh.workflow";
 
-import type { ExecutionContext, Step, WorkflowDefinition } from "./dsl/types";
 import type { EventsConfig } from "./events/types";
 
 /**
@@ -160,7 +158,7 @@ async function main() {
   // Spawn the health worker on HEALTH_PORT (8080). It runs on a dedicated
   // event loop so Iggy's blocking TCP I/O never delays probe responses.
   // The main thread's API server runs on HEALTH_PORT+1 and the worker proxies
-  // /push-event and /execute-step to it.
+  // /push-event to it
   const HEALTH_PORT = Number(process.env.HEALTH_PORT ?? "8080");
   const API_PORT = HEALTH_PORT + 1;
   const healthWorkerPath = import.meta.path
@@ -181,67 +179,15 @@ async function main() {
     postHealthState({ hatchetTokenExpired: true });
   }
 
-  // Start API server on API_PORT (8081) for push-event and execute-step.
-  // Health probes hit the worker on 8080 instead.
+  // Start API server on API_PORT (8081) for push-event. Health probes hit the
+  // worker on 8080 instead. There is deliberately no step-execution endpoint,
+  // since the internal secret is shared with other services and a
+  // caller-supplied org must never pick the tenant a step runs as
   const healthServer = Bun.serve({
     port: API_PORT,
     hostname: "0.0.0.0",
     async fetch(req) {
       const url = new URL(req.url);
-
-      if (req.method === "POST" && url.pathname === "/execute-step") {
-        // Validate internal secret (skip in dev when not configured)
-        if (resolvedSecret) {
-          const auth = req.headers.get("authorization");
-          if (
-            !auth?.startsWith("Bearer ") ||
-            !secretsMatch(auth.slice(7), resolvedSecret)
-          ) {
-            return Response.json({ error: "Unauthorized" }, { status: 401 });
-          }
-        }
-
-        try {
-          const body = (await req.json()) as {
-            stepType: string;
-            config: unknown;
-            input: unknown;
-            orgId: string;
-          };
-          const step = {
-            id: "edge-step",
-            type: body.stepType,
-            name: "edge-step",
-            config: body.config,
-            position: { x: 0, y: 0 },
-          } as unknown as Step;
-          const ctx: ExecutionContext = {
-            workflowId: "edge",
-            runId: crypto.randomUUID(),
-            organizationId: body.orgId,
-            triggerData: {},
-            variables: (body.input as Record<string, unknown>) ?? {},
-            stepResults: {},
-            stepNameToId: {},
-          };
-          const dummyDef = {
-            name: "edge",
-            version: "1.0",
-            steps: [step],
-            edges: [],
-          } as unknown as WorkflowDefinition;
-          const { result } = await executeStep(dummyDef, step, ctx);
-          return Response.json({ result });
-        } catch (err) {
-          logger.error("execute-step failed", {
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return Response.json(
-            { error: err instanceof Error ? err.message : "Internal error" },
-            { status: 500 },
-          );
-        }
-      }
 
       // Push an event to Hatchet via the worker's live gRPC connection
       // Used by vortex-api when direct gRPC from API to Hatchet is unreliable

@@ -39,6 +39,8 @@ const { initializeWorkflow, executeWorkflowStep, getStepById } =
 export interface DSLWorkflowInput {
   workflowId?: string;
   vortexRunId?: string;
+  /** Organization that owns the run, for org-scoped steps */
+  organizationId?: string;
   triggerData: Record<string, unknown>;
   definition: WorkflowDefinition | Record<string, unknown>;
 }
@@ -98,6 +100,7 @@ export async function dslWorkflow(
   const { definition, context, triggerStepId } = await initializeWorkflow({
     workflowId,
     runId,
+    organizationId: input.organizationId,
     triggerData,
     definition: rawDefinition,
   });

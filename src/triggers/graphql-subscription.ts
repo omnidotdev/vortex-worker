@@ -14,9 +14,11 @@ import { createClient } from "graphql-ws";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { vetWebSocketUrl } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 import type { Workflow } from "db/schema";
+import type { PinnedWebSocketTarget } from "lib/ssrf";
 
 // Scan interval for detecting new/removed graphql-subscription-triggered workflows (60s)
 const SCAN_INTERVAL_MS = 60 * 1_000;
@@ -161,8 +163,31 @@ function startGraphQLSubscription(workflow: {
   const wsUrl = normalizeWsUrl(workflow.gqlConfig.endpoint);
   const schedule = extractSchedule(workflow.definition);
 
+  // Outbound guard on every (re)connect: graphql-ws calls `url` before each
+  // socket, so the resolved address is vetted and the socket pinned to it
+  let target: PinnedWebSocketTarget | undefined;
+  // A constructor function rather than a subclass so the global WebSocket is
+  // only read when a socket opens. Bun's WebSocket accepts an options object
+  // at runtime; the TS type only allows string | string[], so we cast
+  const PinnedWebSocket = Object.assign(
+    function PinnedWebSocket(url: string | URL, protocols?: string | string[]) {
+      return new WebSocket(url, {
+        protocols,
+        headers: target?.headers,
+        ...(target?.tls && { tls: target.tls }),
+      } as unknown as string);
+    },
+    { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 },
+  ) as unknown as typeof WebSocket;
+
   const client = createClient({
-    url: wsUrl,
+    url: async () => {
+      target = await vetWebSocketUrl(wsUrl, {
+        organizationId: workflow.organizationId,
+      });
+      return target.url;
+    },
+    webSocketImpl: PinnedWebSocket,
     connectionParams: workflow.gqlConfig.headers
       ? { headers: workflow.gqlConfig.headers }
       : undefined,

@@ -91,6 +91,12 @@ export interface ExecuteOptions {
 
   /** Whether to wait for completion (sync) or return immediately (async) */
   waitForCompletion?: boolean;
+
+  /**
+   * Organization that owns the run. Org-scoped steps (subworkflow, stored
+   * Rivet graphs, MCP, credentials) fail closed without it
+   */
+  organizationId?: string;
 }
 
 /** Configuration for executor backends */

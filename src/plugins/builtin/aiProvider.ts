@@ -15,7 +15,7 @@
  */
 
 import { SYNAPSE_BASE_URL } from "lib/config/env.config";
-import { assertSafeResolvedUrl } from "lib/ssrf";
+import { assertSafeResolvedUrl, createGuardedFetch } from "lib/ssrf";
 
 import type { PluginContext } from "../types";
 
@@ -63,8 +63,24 @@ export function resolveProvider(input: {
   return SYNAPSE_PROVIDER;
 }
 
+/** Sends a provider request; see `ResolvedCredential.send` */
+export type ProviderFetch = (
+  url: string,
+  init: RequestInit,
+) => Promise<Response>;
+
 export type ResolvedCredential =
-  | { ok: true; apiKey: string | undefined; baseUrl: string }
+  | {
+      ok: true;
+      apiKey: string | undefined;
+      baseUrl: string;
+      /**
+       * Fetch to use for this provider's requests. A custom `baseUrl` goes
+       * through the outbound guard on every call (pinned address, re-vetted
+       * redirects); a canonical provider endpoint is operator config
+       */
+      send: ProviderFetch;
+    }
   | { ok: false; error: string };
 
 interface CredentialRequest {
@@ -139,13 +155,19 @@ export async function resolveCredential(
     );
   }
 
+  const guardOptions = { organizationId: context?.organizationId };
+
   if (!isCanonical) {
     try {
-      await assertSafeResolvedUrl(baseUrl);
+      await assertSafeResolvedUrl(baseUrl, guardOptions);
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     }
   }
 
-  return { ok: true, apiKey, baseUrl };
+  const send: ProviderFetch = isCanonical
+    ? (url, init) => fetch(url, init)
+    : createGuardedFetch(guardOptions);
+
+  return { ok: true, apiKey, baseUrl, send };
 }

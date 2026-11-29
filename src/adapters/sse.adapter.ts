@@ -1,9 +1,12 @@
 import logger from "lib/logger";
+import { guardedFetch } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
 type SseAdapterConfig = {
   url: string;
+  /** Org that owns the SSE workflow, for the outbound guard */
+  organizationId?: string;
   headers?: Record<string, string>;
   eventTypes?: string[];
   reconnectDelayMs?: number;
@@ -22,6 +25,7 @@ export class SseAdapter implements EventAdapter {
 
   #config: {
     url: string;
+    organizationId?: string;
     headers: Record<string, string>;
     eventTypes: string[];
     reconnectDelayMs: number;
@@ -31,6 +35,7 @@ export class SseAdapter implements EventAdapter {
   constructor(config: SseAdapterConfig) {
     this.#config = {
       url: config.url,
+      organizationId: config.organizationId,
       headers: config.headers ?? {},
       eventTypes: config.eventTypes ?? [],
       reconnectDelayMs: config.reconnectDelayMs ?? 5_000,
@@ -54,13 +59,19 @@ export class SseAdapter implements EventAdapter {
     this.controller = new AbortController();
 
     try {
-      const response = await fetch(this.#config.url, {
-        headers: {
-          Accept: "text/event-stream",
-          ...this.#config.headers,
+      // Outbound guard: vets and pins the resolved address on every
+      // (re)connect, re-vets redirects
+      const response = await guardedFetch(
+        this.#config.url,
+        {
+          headers: {
+            Accept: "text/event-stream",
+            ...this.#config.headers,
+          },
+          signal: this.controller.signal,
         },
-        signal: this.controller.signal,
-      });
+        { organizationId: this.#config.organizationId },
+      );
 
       if (!response.ok) {
         throw new Error(`SSE connection failed: ${response.status}`);

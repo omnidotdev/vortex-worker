@@ -54,7 +54,8 @@ function extractPollingConfig(
 
   if (!config.url) return null;
 
-  // SSRF protection: reject polling URLs targeting private/internal addresses
+  // Cheap literal pre-check; the adapter's guarded fetch vets the resolved
+  // address on every poll
   try {
     const parsedUrl = new URL(config.url as string);
     if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
@@ -158,7 +159,10 @@ async function startPollingConsumer(workflow: {
   definition: unknown;
   pollingConfig: PollingTriggerConfig;
 }): Promise<void> {
-  const adapter = new PollingAdapter(workflow.pollingConfig);
+  const adapter = new PollingAdapter({
+    ...workflow.pollingConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -208,7 +212,10 @@ export async function buildActivePollingAdapters(
     const pollingConfig = extractPollingConfig(w.definition);
     if (!pollingConfig) continue;
 
-    const adapter = new PollingAdapter(pollingConfig);
+    const adapter = new PollingAdapter({
+      ...pollingConfig,
+      organizationId: w.organizationId,
+    });
     result.set(w.id, adapter);
   }
 

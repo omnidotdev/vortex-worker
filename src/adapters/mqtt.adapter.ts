@@ -1,9 +1,19 @@
 import mqtt from "mqtt";
 
 import logger from "lib/logger";
+import { assertSafeEndpoint, pinEndpointUrl } from "lib/ssrf";
 
 import type { MqttClient } from "mqtt";
 import type { EventAdapter, NormalizedEvent } from "./types";
+
+/** Broker protocols mqtt.js opens as plain TCP/TLS sockets */
+const PINNABLE_MQTT_PROTOCOLS = new Set([
+  "mqtt:",
+  "mqtts:",
+  "tcp:",
+  "ssl:",
+  "tls:",
+]);
 
 export class MqttAdapter implements EventAdapter {
   name = "mqtt";
@@ -14,6 +24,7 @@ export class MqttAdapter implements EventAdapter {
 
   #config: {
     brokerUrl: string;
+    organizationId?: string;
     topic: string;
     clientId?: string;
     username?: string;
@@ -24,6 +35,9 @@ export class MqttAdapter implements EventAdapter {
 
   constructor(config: {
     brokerUrl: string;
+    /** Org that owns the trigger, for the outbound guard */
+    organizationId?: string;
+
     topic: string;
     clientId?: string;
     username?: string;
@@ -39,8 +53,22 @@ export class MqttAdapter implements EventAdapter {
   }
 
   async start(): Promise<void> {
+    // Outbound guard: TCP/TLS brokers are pinned to the vetted IP, so the
+    // client's automatic reconnects cannot be retargeted by DNS. WebSocket
+    // brokers (ws/wss) are vetted only: mqtt.js opens those itself
+    const guard = { organizationId: this.#config.organizationId };
+    const protocol = new URL(this.#config.brokerUrl).protocol;
+    let pin: { url: string; servername?: string };
+    if (PINNABLE_MQTT_PROTOCOLS.has(protocol)) {
+      pin = await pinEndpointUrl(this.#config.brokerUrl, guard);
+    } else {
+      await assertSafeEndpoint(this.#config.brokerUrl, guard);
+      pin = { url: this.#config.brokerUrl };
+    }
+
     return new Promise((resolve, reject) => {
-      this.client = mqtt.connect(this.#config.brokerUrl, {
+      this.client = mqtt.connect(pin.url, {
+        ...(pin.servername && { servername: pin.servername }),
         clientId: this.#config.clientId,
         username: this.#config.username,
         password: this.#config.password,

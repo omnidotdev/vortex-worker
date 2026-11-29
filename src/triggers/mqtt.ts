@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 import type { Workflow } from "db/schema";
@@ -141,7 +142,10 @@ async function startMqttConsumer(workflow: {
   definition: unknown;
   mqttConfig: MqttTriggerConfig;
 }): Promise<void> {
-  const adapter = new MqttAdapter(workflow.mqttConfig);
+  const adapter = new MqttAdapter({
+    ...workflow.mqttConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -162,6 +166,10 @@ async function startMqttConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.mqttConfig.brokerUrl, {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("MQTT consumer started", {
@@ -191,7 +199,10 @@ export async function buildActiveMqttAdapters(
     const mqttConfig = extractMqttConfig(w.definition);
     if (!mqttConfig) continue;
 
-    const adapter = new MqttAdapter(mqttConfig);
+    const adapter = new MqttAdapter({
+      ...mqttConfig,
+      organizationId: w.organizationId,
+    });
     result.set(w.id, adapter);
   }
 

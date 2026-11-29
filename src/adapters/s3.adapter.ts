@@ -1,12 +1,15 @@
 import { ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 
 import logger from "lib/logger";
+import { createVettedAgents } from "lib/ssrf";
 
 import type { EventAdapter, NormalizedEvent } from "./types";
 
 type S3EventType = "created" | "modified" | "deleted";
 
 type S3AdapterConfig = {
+  /** Org that owns the trigger, for the outbound guard */
+  organizationId?: string;
   bucket: string;
   prefix?: string;
   endpoint?: string;
@@ -48,6 +51,10 @@ export class S3Adapter implements EventAdapter {
     this.client = new S3Client({
       region: this.#config.region,
       endpoint: this.#config.endpoint,
+      // Outbound guard: SDK sockets connect only to vetted addresses
+      requestHandler: createVettedAgents({
+        organizationId: config.organizationId,
+      }),
       credentials: {
         accessKeyId: config.accessKeyId,
         secretAccessKey: config.secretAccessKey,

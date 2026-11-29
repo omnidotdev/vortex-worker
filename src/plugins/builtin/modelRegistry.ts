@@ -15,6 +15,7 @@ import {
 } from "./aiProvider";
 
 import type { PluginCallResult, PluginContext } from "../types";
+import type { ProviderFetch } from "./aiProvider";
 import type { BuiltinPlugin } from "./types";
 
 type ModelProvider =
@@ -260,6 +261,7 @@ type PreparedCall =
       config: ProviderConfig;
       apiKey: string | undefined;
       baseUrl: string;
+      send: ProviderFetch;
       model: string | undefined;
     }
   | { ok: false; error: string };
@@ -297,6 +299,7 @@ async function prepareCall(
     config,
     apiKey: credential.apiKey,
     baseUrl: credential.baseUrl,
+    send: credential.send,
     model:
       input.model ||
       (provider === SYNAPSE_PROVIDER ? DEFAULT_SYNAPSE_MODEL : undefined),
@@ -324,7 +327,7 @@ const chat = async (
       };
     }
 
-    const { provider, config, apiKey, baseUrl, model } = prepared;
+    const { provider, config, apiKey, baseUrl, model, send } = prepared;
     let endpoint = config.chatEndpoint;
 
     // For HuggingFace, append model to URL
@@ -360,7 +363,7 @@ const chat = async (
       headers["anthropic-version"] = "2023-06-01";
     }
 
-    const response = await fetch(url, {
+    const response = await send(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -442,7 +445,7 @@ const complete = async (
       };
     }
 
-    const { provider, apiKey, baseUrl, model } = prepared;
+    const { provider, apiKey, baseUrl, model, send } = prepared;
     const url = `${baseUrl}${config.completeEndpoint}`;
 
     const body = {
@@ -461,7 +464,7 @@ const complete = async (
       headers[config.authHeader] = `${config.authPrefix}${apiKey}`;
     }
 
-    const response = await fetch(url, {
+    const response = await send(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -533,7 +536,7 @@ const embed = async (
       };
     }
 
-    const { provider, config, apiKey, baseUrl, model } = prepared;
+    const { provider, config, apiKey, baseUrl, model, send } = prepared;
     let endpoint = embedEndpoint;
 
     // For HuggingFace, use model in URL
@@ -571,7 +574,7 @@ const embed = async (
       headers[config.authHeader] = `${config.authPrefix}${apiKey}`;
     }
 
-    const response = await fetch(url, {
+    const response = await send(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -646,7 +649,7 @@ const listModels = async (
       };
     }
 
-    const { provider, config, apiKey, baseUrl } = prepared;
+    const { provider, config, apiKey, baseUrl, send } = prepared;
 
     // Not all providers have a models endpoint
     let url: string;
@@ -677,7 +680,7 @@ const listModels = async (
       headers[config.authHeader] = `${config.authPrefix}${apiKey}`;
     }
 
-    const response = await fetch(url, { headers });
+    const response = await send(url, { headers });
 
     if (!response.ok) {
       const error = await response.text();

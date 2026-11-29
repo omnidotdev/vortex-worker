@@ -38,6 +38,7 @@ const runStore = new Map<
     workflowId: string;
     definition: WorkflowDefinition;
     triggerData: Record<string, unknown>;
+    organizationId?: string;
     status: ExecutionResult["status"];
     startedAt: Date;
     completedAt?: Date;
@@ -129,6 +130,7 @@ export class LocalExecutor implements WorkflowExecutor {
       workflowId,
       definition: dslDefinition,
       triggerData: triggerData || {},
+      organizationId: options?.organizationId,
       status: "pending",
       startedAt: new Date(),
       steps: [],
@@ -307,7 +309,7 @@ export class LocalExecutor implements WorkflowExecutor {
         run.workflowId,
         runId,
         run.triggerData,
-        undefined, // organizationId
+        run.organizationId,
         run.stepNameToId,
       );
 

@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import { assertSafeEndpoint } from "lib/ssrf";
 import { applyScheduleFilter, extractSchedule } from "./schedule-filter";
 
 import type { Workflow } from "db/schema";
@@ -139,7 +140,10 @@ async function startAmqpConsumer(workflow: {
   definition: unknown;
   amqpConfig: AmqpTriggerConfig;
 }): Promise<void> {
-  const adapter = new AmqpAdapter(workflow.amqpConfig);
+  const adapter = new AmqpAdapter({
+    ...workflow.amqpConfig,
+    organizationId: workflow.organizationId,
+  });
   const schedule = extractSchedule(workflow.definition);
 
   adapter.onEvent(async (event) => {
@@ -160,6 +164,10 @@ async function startAmqpConsumer(workflow: {
   });
 
   try {
+    // Outbound guard: refuse internal or cluster hosts before connecting
+    await assertSafeEndpoint(workflow.amqpConfig.url, {
+      organizationId: workflow.organizationId,
+    });
     await adapter.start();
     activeAdapters.set(workflow.id, adapter);
     logger.info("AMQP consumer started", {
@@ -189,7 +197,10 @@ export async function buildActiveAmqpAdapters(
     const amqpConfig = extractAmqpConfig(w.definition);
     if (!amqpConfig) continue;
 
-    const adapter = new AmqpAdapter(amqpConfig);
+    const adapter = new AmqpAdapter({
+      ...amqpConfig,
+      organizationId: w.organizationId,
+    });
     result.set(w.id, adapter);
   }
 

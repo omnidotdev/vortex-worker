@@ -101,7 +101,7 @@ describe("resolveCredential", () => {
       ctx(resolver),
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       apiKey: SYNAPSE_KEY,
       baseUrl: "https://gateway.synapse.omni.dev/v1",
@@ -119,7 +119,7 @@ describe("resolveCredential", () => {
       ctx(resolver),
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       apiKey: OPENAI_KEY,
       baseUrl: OPENAI_BASE,
@@ -271,7 +271,7 @@ describe("resolveCredential", () => {
       ctx(async () => undefined),
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       apiKey: undefined,
       baseUrl: "http://localhost:11434/api",
