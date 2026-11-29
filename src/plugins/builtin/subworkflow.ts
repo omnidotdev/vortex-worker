@@ -4,6 +4,8 @@
  * Execute another workflow as a step.
  */
 
+import { RUN_LIMIT_REACHED_MESSAGE } from "billing/runAdmission";
+import { admitRuns } from "billing/runCap";
 import { eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
@@ -64,6 +66,23 @@ const executeSubworkflow = async (
       return {
         success: false,
         error: `Subworkflow is disabled: ${workflowId}`,
+        durationMs: performance.now() - startTime,
+      };
+    }
+
+    // A subworkflow is its own run, so it counts against the calling
+    // workspace's monthly run cap
+    if (
+      !(await admitRuns({
+        organizationId:
+          context?.organizationId ?? targetWorkflow.organizationId,
+        workflowId,
+        trigger: "subworkflow",
+      }))
+    ) {
+      return {
+        success: false,
+        error: RUN_LIMIT_REACHED_MESSAGE,
         durationMs: performance.now() - startTime,
       };
     }

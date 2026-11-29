@@ -6,6 +6,7 @@
  */
 
 import { context, trace } from "@opentelemetry/api";
+import { admitRuns } from "billing/runCap";
 import { getDb } from "db";
 import {
   eventLogTable,
@@ -686,6 +687,18 @@ async function routeEvent(rawEvent: OmniEvent): Promise<void> {
                       return;
                     }
 
+                    // Enforce the monthly run cap once per batch run (outside
+                    // the retry so a retried dispatch is not counted twice)
+                    if (
+                      !(await admitRuns({
+                        organizationId: currentWorkflow.organizationId,
+                        workflowId: currentWorkflow.id,
+                        trigger: "event_batch",
+                      }))
+                    ) {
+                      return;
+                    }
+
                     await withRetry(async () => {
                       const engineWorkflowId = `event-${currentWorkflow.id}-${Date.now()}`;
                       const engineRunId = `run-${crypto.randomUUID()}`;
@@ -753,6 +766,18 @@ async function routeEvent(rawEvent: OmniEvent): Promise<void> {
         }
 
         try {
+          // Enforce the monthly run cap before starting the run (outside the
+          // retry so a retried dispatch is not counted twice)
+          if (
+            !(await admitRuns({
+              organizationId: workflow.organizationId,
+              workflowId: workflow.id,
+              trigger: "event",
+            }))
+          ) {
+            continue;
+          }
+
           const run = await withRetry(async () => {
             const engineWorkflowId = `event-${workflow.id}-${Date.now()}`;
             const engineRunId = `run-${crypto.randomUUID()}`;

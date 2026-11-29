@@ -7,6 +7,7 @@
  */
 
 import { PollingAdapter } from "adapters/polling.adapter";
+import { admitRuns } from "billing/runCap";
 import { getDb } from "db";
 import { workflowRunTable, workflowTable } from "db/schema";
 import { eq } from "drizzle-orm";
@@ -90,6 +91,17 @@ async function dispatchFromPolling(
   let runId: string | undefined;
 
   try {
+    // Enforce the workspace's monthly run cap before starting the run
+    if (
+      !(await admitRuns({
+        organizationId,
+        workflowId,
+        trigger: "polling",
+      }))
+    ) {
+      return;
+    }
+
     const [run] = await db
       .insert(workflowRunTable)
       .values({

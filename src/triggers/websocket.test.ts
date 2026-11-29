@@ -46,6 +46,11 @@ mock.module("drizzle-orm", () => ({
   eq: mock(() => ({})),
 }));
 
+// Stub the run-cap admission (exercised in src/__tests__/runCap.test.ts)
+mock.module("billing/runCap", () => ({
+  admitRuns: mock(() => Promise.resolve(true)),
+}));
+
 mock.module("lib/logger", () => ({
   default: {
     info: mock(() => {}),

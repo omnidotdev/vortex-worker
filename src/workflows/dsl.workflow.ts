@@ -1,5 +1,7 @@
 import { CreateTaskWorkflow } from "@hatchet-dev/typescript-sdk/v1";
 import { checkUsage, recordUsage } from "billing";
+import { RUN_LIMIT_REACHED_MESSAGE } from "billing/runAdmission";
+import { admitRuns } from "billing/runCap";
 import { eq } from "drizzle-orm";
 
 import logger from "lib/logger";
@@ -223,6 +225,19 @@ export const dslWorkflow = CreateTaskWorkflow({
         .where(eq(workflowRunTable.id, input.runId));
       dbRunId = input.runId;
     } else {
+      // No pre-created run: this execution starts a new run, so it counts
+      // against the workspace's monthly run cap like every other start
+      if (
+        organizationId &&
+        !(await admitRuns({
+          organizationId,
+          workflowId,
+          trigger: "dsl",
+        }))
+      ) {
+        throw new Error(RUN_LIMIT_REACHED_MESSAGE);
+      }
+
       dbRunId = await createWorkflowRun({
         workflowId,
         engineWorkflowId: "dsl-workflow",

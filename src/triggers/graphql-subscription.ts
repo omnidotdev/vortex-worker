@@ -6,6 +6,7 @@
  * workflow is dispatched via Hatchet's event bus.
  */
 
+import { admitRuns } from "billing/runCap";
 import { getDb } from "db";
 import { workflowRunTable, workflowTable } from "db/schema";
 import { eq } from "drizzle-orm";
@@ -88,6 +89,17 @@ async function dispatchFromGraphQLSubscription(
   let runId: string | undefined;
 
   try {
+    // Enforce the workspace's monthly run cap before starting the run
+    if (
+      !(await admitRuns({
+        organizationId,
+        workflowId,
+        trigger: "graphql-subscription",
+      }))
+    ) {
+      return;
+    }
+
     const [run] = await db
       .insert(workflowRunTable)
       .values({
