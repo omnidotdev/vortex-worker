@@ -4,11 +4,9 @@ import {
   applyTransform,
   bridgeTierSyncEvent,
   evaluateCondition,
-  isDuplicate,
   normalizeToCloudEvent,
 } from "../router";
 
-import type { Redis } from "iovalkey";
 import type { OmniEvent } from "../types";
 
 /** Build a minimal OmniEvent for tests, overriding only what matters. */
@@ -72,62 +70,6 @@ describe("evaluateCondition", () => {
   it("returns true when condition is an empty string (not a valid path, treated as invalid)", () => {
     // Empty string is not null, it goes through JSONPath evaluation and returns false
     expect(evaluateCondition("", {})).toBe(false);
-  });
-});
-
-describe("isDuplicate", () => {
-  it("returns false when cache is null (no Redis configured)", async () => {
-    expect(await isDuplicate(null, "org1", "key1")).toBe(false);
-  });
-
-  it("returns false when dedupKey is undefined (no dedup key)", async () => {
-    // Pass a non-null mock so the dedupKey guard is what triggers early return
-    const mockCache = {} as Redis | null;
-    expect(await isDuplicate(mockCache, "org1", undefined)).toBe(false);
-  });
-
-  it("returns false when event is new (first delivery)", async () => {
-    const mockCache = {
-      set: async () => "OK",
-    } as unknown as Redis | null;
-    expect(await isDuplicate(mockCache, "org1", "key1")).toBe(false);
-  });
-
-  it("returns true when event is a duplicate (already seen)", async () => {
-    const mockCache = {
-      set: async () => null,
-    } as unknown as Redis | null;
-    expect(await isDuplicate(mockCache, "org1", "key1")).toBe(true);
-  });
-
-  it("returns false when Redis throws (fail open)", async () => {
-    const mockCache = {
-      set: async () => {
-        throw new Error("READONLY");
-      },
-    } as unknown as Redis | null;
-    expect(await isDuplicate(mockCache, "org1", "key1")).toBe(false);
-  });
-
-  it("keys on the value passed in (dedup namespace is per org + key)", async () => {
-    const seen = new Set<string>();
-    const mockCache = {
-      // Emulate SET NX: "OK" on first write, null if the key already exists
-      set: async (key: string) => {
-        if (seen.has(key)) return null;
-        seen.add(key);
-        return "OK";
-      },
-    } as unknown as Redis | null;
-
-    // Two related events sharing a correlationId but with distinct dedup keys
-    // (their unique event ids) are BOTH processed: neither is a duplicate.
-    expect(await isDuplicate(mockCache, "org1", "event-id-a")).toBe(false);
-    expect(await isDuplicate(mockCache, "org1", "event-id-b")).toBe(false);
-
-    // A true redelivery (same dedup key) is dropped the second time.
-    expect(await isDuplicate(mockCache, "org1", "idem-1")).toBe(false);
-    expect(await isDuplicate(mockCache, "org1", "idem-1")).toBe(true);
   });
 });
 

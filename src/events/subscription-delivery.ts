@@ -9,7 +9,9 @@
  * timings, error class; never the request body, headers, or secret). A failed attempt is retried with capped,
  * jittered exponential backoff up to a bounded number of attempts, then the
  * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line
- * and a Sentry event. Failures to record are logged, never swallowed.
+ * and a Sentry event. A delivery that cannot be recorded fails the event
+ * (logged, then thrown) so the router retries the event instead of sending
+ * it untracked.
  *
  * Receivers get a stable `X-Vortex-Event-Id` and `X-Vortex-Delivery-Id` on
  * every attempt so they can dedupe retries and redeliveries.
@@ -690,78 +692,6 @@ const runAttempt = async (
   });
 };
 
-/**
- * Deliver an event to a single subscription: record the delivery, then make
- * the first attempt. If the delivery cannot be recorded the event is still
- * sent once (losing it would be worse), and the gap is logged as an error
- */
-const deliverToSubscription = async (
-  deps: DeliveryDeps,
-  event: OmniEvent,
-  subscription: EventSubscription,
-): Promise<void> => {
-  const snapshot = toEventSnapshot(event);
-  const leaseUntil = new Date(deps.now().getTime() + CLAIM_LEASE_MS);
-
-  let deliveryId: string;
-  try {
-    ({ id: deliveryId } = await deps.store.createDelivery({
-      subscriptionId: subscription.id,
-      eventId: event.id,
-      eventType: event.type,
-      organizationId: event.organizationId,
-      event: snapshot,
-      nextRetryAt: leaseUntil.toISOString(),
-    }));
-  } catch (err) {
-    const untrackedId = crypto.randomUUID();
-    logger.error("Failed to record subscription delivery, sending untracked", {
-      deliveryId: untrackedId,
-      subscriptionId: subscription.id,
-      eventId: event.id,
-      eventType: event.type,
-      error: errorSummary(err),
-    });
-    const result = await attemptDelivery(
-      deps,
-      { id: untrackedId, eventId: event.id, eventType: event.type },
-      subscription,
-      { snapshot },
-      1,
-    );
-    if (result.outcome === "failed") {
-      surfaceFinalFailure({
-        deliveryId: untrackedId,
-        subscriptionId: subscription.id,
-        subscriptionName: subscription.name,
-        eventId: event.id,
-        eventType: event.type,
-        attempts: 1,
-        httpStatus: result.httpStatus,
-        errorClass: result.errorClass,
-        error: result.error,
-      });
-    }
-    return;
-  }
-
-  await runAttempt(
-    deps,
-    {
-      id: deliveryId,
-      subscriptionId: subscription.id,
-      eventId: event.id,
-      eventType: event.type,
-      organizationId: event.organizationId,
-      attempts: 0,
-      event: snapshot,
-      payload: null,
-    },
-    subscription,
-    { snapshot },
-  );
-};
-
 /** Drizzle-backed store */
 const createDbStore = (): DeliveryStore => ({
   createDelivery: async (values) => {
@@ -844,29 +774,132 @@ const getDefaultDeps = (): DeliveryDeps => {
   return defaultDeps;
 };
 
+/** Raised when one or more subscription deliveries could not be recorded */
+export class DeliveryRecordError extends Error {
+  readonly failed: number;
+  /** First attempts of the deliveries that were recorded; never rejects */
+  readonly attempts: Promise<void>;
+
+  constructor(failed: number, total: number, attempts: Promise<void>) {
+    super(`Failed to record ${failed} of ${total} subscription deliveries`);
+    this.name = "DeliveryRecordError";
+    this.failed = failed;
+    this.attempts = attempts;
+  }
+}
+
 /**
- * Deliver an event to all matching subscriptions, concurrently. Each
- * subscription's failures are handled individually; anything that still
- * escapes is logged rather than dropped
+ * Record a delivery row for every matching subscription, then start each
+ * first attempt in the background.
+ *
+ * Resolves once every row is recorded, before any HTTP attempt settles, so the
+ * router can mark the event processed only after its deliveries are durable.
+ * The returned `attempts` promise settles when the first attempts finish and
+ * never rejects. A row whose attempt is interrupted is still picked up by the
+ * retry poller once its lease expires.
+ *
+ * Throws {@link DeliveryRecordError} when any row cannot be recorded, so the
+ * caller fails the event and it is retried as a whole instead of being sent
+ * untracked. Rows that were recorded are still attempted, so a retry can
+ * deliver those subscriptions twice; receivers dedupe on `X-Vortex-Event-Id`
+ */
+const queueSubscriptionDeliveries = async (
+  event: OmniEvent,
+  subscriptions: EventSubscription[],
+  deps: DeliveryDeps = getDefaultDeps(),
+): Promise<{ attempts: Promise<void> }> => {
+  const snapshot = toEventSnapshot(event);
+  const leaseUntil = new Date(deps.now().getTime() + CLAIM_LEASE_MS);
+
+  const recorded = await Promise.allSettled(
+    subscriptions.map((subscription) =>
+      deps.store.createDelivery({
+        subscriptionId: subscription.id,
+        eventId: event.id,
+        eventType: event.type,
+        organizationId: event.organizationId,
+        event: snapshot,
+        nextRetryAt: leaseUntil.toISOString(),
+      }),
+    ),
+  );
+
+  const queued: {
+    delivery: DeliveryRecord;
+    subscription: EventSubscription;
+  }[] = [];
+  let failed = 0;
+
+  recorded.forEach((result, i) => {
+    const subscription = subscriptions[i];
+    if (!subscription) return;
+
+    if (result.status === "rejected") {
+      failed += 1;
+      logger.error("Failed to record subscription delivery", {
+        subscriptionId: subscription.id,
+        eventId: event.id,
+        eventType: event.type,
+        error: errorSummary(result.reason),
+      });
+      return;
+    }
+
+    queued.push({
+      subscription,
+      delivery: {
+        id: result.value.id,
+        subscriptionId: subscription.id,
+        eventId: event.id,
+        eventType: event.type,
+        organizationId: event.organizationId,
+        attempts: 0,
+        event: snapshot,
+        payload: null,
+      },
+    });
+  });
+
+  const attempts = Promise.allSettled(
+    queued.map(({ delivery, subscription }) =>
+      runAttempt(deps, delivery, subscription, { snapshot }),
+    ),
+  ).then((results) => {
+    results.forEach((result, i) => {
+      if (result.status === "rejected") {
+        logger.error("Subscription delivery crashed", {
+          subscriptionId: queued[i]?.subscription.id,
+          eventId: event.id,
+          eventType: event.type,
+          error: errorSummary(result.reason),
+        });
+      }
+    });
+  });
+
+  if (failed > 0) {
+    throw new DeliveryRecordError(failed, subscriptions.length, attempts);
+  }
+
+  return { attempts };
+};
+
+/**
+ * Deliver an event to all matching subscriptions and wait for the first
+ * attempts to settle. Throws {@link DeliveryRecordError} like
+ * {@link queueSubscriptionDeliveries}
  */
 const deliverToSubscriptions = async (
   event: OmniEvent,
   subscriptions: EventSubscription[],
   deps: DeliveryDeps = getDefaultDeps(),
 ): Promise<void> => {
-  const results = await Promise.allSettled(
-    subscriptions.map((sub) => deliverToSubscription(deps, event, sub)),
+  const { attempts } = await queueSubscriptionDeliveries(
+    event,
+    subscriptions,
+    deps,
   );
-  results.forEach((result, i) => {
-    if (result.status === "rejected") {
-      logger.error("Subscription delivery crashed", {
-        subscriptionId: subscriptions[i]?.id,
-        eventId: event.id,
-        eventType: event.type,
-        error: errorSummary(result.reason),
-      });
-    }
-  });
+  await attempts;
 };
 
 /**
@@ -990,4 +1023,9 @@ const startRetryPoller = (): ReturnType<typeof setInterval> => {
   }, POLL_INTERVAL_MS);
 };
 
-export { deliverToSubscriptions, processDueDeliveries, startRetryPoller };
+export {
+  deliverToSubscriptions,
+  processDueDeliveries,
+  queueSubscriptionDeliveries,
+  startRetryPoller,
+};

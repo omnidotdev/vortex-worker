@@ -20,7 +20,7 @@ const STREAM_ID = "omni-events";
 // Per-pod named consumer id. Each worker replica MUST use a distinct id: two
 // clients polling the same single (kind 1) consumer id concurrently deadlock on
 // our server version (every poll hangs forever). With distinct ids each replica
-// drains independently and routeEvent's correlationId dedup keeps each event a
+// drains independently and routeEvent's dedup claim keeps each event a
 // single dispatch across replicas.
 const CONSUMER_ID = `vortex-worker-${process.env.HOSTNAME ?? crypto.randomUUID()}`;
 const POLL_INTERVAL_MS = 100;
@@ -330,8 +330,8 @@ class EventsConsumer {
     // SDK's `Next` strategy stalls after the first batch on our server version,
     // so we track the next offset per partition ourselves: seed it from the
     // server-stored offset on first poll, then advance past each batch. The two
-    // worker replicas may both poll the same offset; routeEvent's correlationId
-    // dedup makes a re-delivered event a no-op, so each event dispatches once.
+    // worker replicas may both poll the same offset; routeEvent's dedup claim
+    // makes a re-delivered event a no-op, so each event dispatches once.
     const consumer = { kind: 1 as const, id: CONSUMER_ID };
 
     for (let partitionId = 0; partitionId < DEFAULT_PARTITIONS; partitionId++) {
