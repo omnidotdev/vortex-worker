@@ -77,6 +77,24 @@ describe("resolveTemplateEnv", () => {
     }
   });
 
+  it("keeps the env the seeded Fractal email workflows read", () => {
+    // vortex-api seeds fractal-email-send (member lookup, render, Herald send,
+    // and the suppression lookup) and fractal-staff-alert-send with these; a
+    // dropped key resolves to "" and turns that step's call off
+    for (const key of [
+      "AUTH_API_URL",
+      "ORG_SYNC_SERVICE_TOKEN",
+      "FRACTAL_APP_URL",
+      "EMAIL_RENDER_SECRET",
+      "HERALD_API_URL",
+      "HERALD_API_KEY",
+      "VORTEX_API_URL",
+      "VORTEX_API_KEY",
+    ]) {
+      expect(PLATFORM_TEMPLATE_ENV_KEYS).toContain(key);
+    }
+  });
+
   it("fails closed when the platform org is unset", () => {
     expect(resolveTemplateEnv(undefined, undefined, fakeEnv)).toEqual({});
     expect(resolveTemplateEnv("", "", fakeEnv)).toEqual({});
