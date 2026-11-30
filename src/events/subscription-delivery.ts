@@ -241,6 +241,38 @@ const signPayload = async (
     .join("");
 };
 
+/** Header carrying the delivery time, in Unix seconds */
+export const TIMESTAMP_HEADER = "X-Vortex-Timestamp";
+
+/** Header carrying the HMAC over `<timestamp>.<body>` */
+export const TIMESTAMPED_SIGNATURE_HEADER = "X-Vortex-Signature-V2";
+
+/**
+ * Build the signature headers for one delivery attempt.
+ *
+ * The body-only signature (in the subscription's configured header) is kept for
+ * receivers that verify it today. The timestamped signature binds the delivery
+ * time into the MAC, so a receiver that checks it can reject a captured delivery
+ * replayed outside its tolerance window. Every attempt, retries included, is
+ * signed with a fresh timestamp
+ */
+export const buildSignatureHeaders = async (
+  subscription: Pick<EventSubscription, "hmacSecret" | "signatureHeader">,
+  payloadStr: string,
+  nowMs: number = Date.now(),
+): Promise<Record<string, string>> => {
+  const timestamp = Math.floor(nowMs / 1000).toString();
+  const [bodySignature, timestampedSignature] = await Promise.all([
+    signPayload(subscription.hmacSecret, payloadStr),
+    signPayload(subscription.hmacSecret, `${timestamp}.${payloadStr}`),
+  ]);
+  return {
+    [subscription.signatureHeader]: bodySignature,
+    [TIMESTAMP_HEADER]: timestamp,
+    [TIMESTAMPED_SIGNATURE_HEADER]: timestampedSignature,
+  };
+};
+
 /**
  * Total attempts allowed for a subscription: the first attempt plus
  * `maxRetries` retries, clamped to [1, MAX_ATTEMPTS_CAP]
@@ -445,7 +477,11 @@ const attemptDelivery = async (
       "body" in source
         ? source.body
         : await buildPayloadBody(source.snapshot, subscription);
-    const signature = await signPayload(subscription.hmacSecret, body);
+    const signatureHeaders = await buildSignatureHeaders(
+      subscription,
+      body,
+      deps.now().getTime(),
+    );
 
     // Outbound guard: http(s) only, resolved address vetted and pinned,
     // redirects re-vetted. Only platform subscriptions may use the internal
@@ -456,7 +492,7 @@ const attemptDelivery = async (
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          [subscription.signatureHeader]: signature,
+          ...signatureHeaders,
           "X-Vortex-Event-Type": delivery.eventType,
           // Stable across attempts and redeliveries, for receiver dedupe
           "X-Vortex-Event-Id": delivery.eventId,
