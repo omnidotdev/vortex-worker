@@ -1,0 +1,571 @@
+import { describe, expect, it, spyOn } from "bun:test";
+
+import {
+  subscriptionDeliveryAttemptTable,
+  subscriptionDeliveryTable,
+} from "db/schema";
+import { drizzle } from "drizzle-orm/node-postgres";
+import jsonata from "jsonata";
+import { Pool } from "pg";
+
+import { OutboundRequestBlockedError } from "lib/ssrf";
+import {
+  MAX_ATTEMPTS_CAP,
+  backoffDelayMs,
+  buildPayloadBody,
+  classifyError,
+  deliverToSubscriptions,
+  maxAttemptsFor,
+  processDueDeliveries,
+  toEventSnapshot,
+} from "../subscription-delivery";
+
+import type { EventSubscription } from "db/schema";
+import type {
+  DeliveryDeps,
+  DeliveryRecord,
+  DeliveryStore,
+} from "../subscription-delivery";
+import type { OmniEvent } from "../types";
+
+const ORG = "33880602-cf32-4d8d-8db3-a4a9994c5d45";
+
+/** The production IDP transform shape (JSONata object constructor) */
+const IDP_TRANSFORM = `{
+  "eventType": $substringAfter(type, "gatekeeper."),
+  "organizationId": data.organizationId,
+  "userId": data.userId,
+  "deletedAt": $now()
+}`;
+
+const makeEvent = (overrides: Partial<OmniEvent> = {}): OmniEvent => ({
+  id: "811cec68-8d78-4d3c-a690-d6573640f3ba",
+  type: "gatekeeper.user.deleted",
+  source: "omni.gatekeeper",
+  subject: "0d0eacd3-19e0-4d16-9a3b-0085266f3cdc",
+  data: { userId: "0d0eacd3-19e0-4d16-9a3b-0085266f3cdc" },
+  timestamp: "2026-11-29T23:36:22.893Z",
+  organizationId: ORG,
+  ...overrides,
+});
+
+const makeSubscription = (
+  overrides: Partial<EventSubscription> = {},
+): EventSubscription => ({
+  id: "3de84118-11f3-4aac-aa31-3d2eaf4f54ef",
+  organizationId: ORG,
+  name: "synapse-idp-user-deleted",
+  description: null,
+  sourcePattern: null,
+  typePattern: "gatekeeper.user.deleted",
+  targetUrl: "https://api.synapse.example/webhooks/idp",
+  hmacSecret: "test-secret",
+  signatureHeader: "x-idp-signature",
+  transform: IDP_TRANSFORM,
+  payloadMode: "envelope",
+  maxRetries: 2,
+  initialBackoffMs: 1000,
+  backoffMultiplier: 2,
+  enabled: true,
+  createdAt: new Date(),
+  updatedAt: new Date(),
+  ...overrides,
+});
+
+type Captured = {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+};
+
+/** In-memory store plus a scripted transport */
+const makeHarness = (responses: Array<number | Error>) => {
+  const deliveries = new Map<string, Record<string, unknown>>();
+  const attempts: Record<string, unknown>[] = [];
+  const requests: Captured[] = [];
+  const subscriptions = new Map<string, EventSubscription>();
+  let clock = new Date("2026-11-30T00:00:00.000Z").getTime();
+  let nextId = 0;
+
+  const store: DeliveryStore = {
+    createDelivery: async (values) => {
+      const id = `delivery-${++nextId}`;
+      deliveries.set(id, {
+        id,
+        ...values,
+        status: "queued",
+        attempts: 0,
+        payload: null,
+      });
+      return { id };
+    },
+    recordAttempt: async (values) => {
+      attempts.push(values);
+    },
+    updateDelivery: async (id, expectedAttempts, patch) => {
+      const row = deliveries.get(id);
+      if (!row) throw new Error(`no delivery ${id}`);
+      // Same guard as the database store
+      if (
+        !["queued", "pending"].includes(String(row.status)) ||
+        row.attempts !== expectedAttempts
+      ) {
+        return false;
+      }
+      Object.assign(row, patch);
+      return true;
+    },
+    claimDue: async (now, leaseUntil) => {
+      const due = [...deliveries.values()].filter(
+        (d) =>
+          ["queued", "pending"].includes(String(d.status)) &&
+          typeof d.nextRetryAt === "string" &&
+          new Date(d.nextRetryAt).getTime() <= now.getTime(),
+      );
+      for (const d of due) d.nextRetryAt = leaseUntil.toISOString();
+      return due as unknown as DeliveryRecord[];
+    },
+    getSubscription: async (id) => subscriptions.get(id),
+  };
+
+  const send = (async (url: string | URL, init: RequestInit = {}) => {
+    requests.push({
+      url: String(url),
+      headers: init.headers as Record<string, string>,
+      body: String(init.body),
+    });
+    const next = responses.shift() ?? 200;
+    if (next instanceof Error) throw next;
+    return new Response("{}", { status: next });
+  }) as DeliveryDeps["send"];
+
+  const deps: DeliveryDeps = {
+    store,
+    send,
+    now: () => new Date(clock),
+    random: () => 0.5,
+  };
+
+  return {
+    deps,
+    deliveries,
+    attempts,
+    requests,
+    subscriptions,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+};
+
+describe("delivery rows survive the ORM for transformed payloads", () => {
+  it("JSONata results are null-prototype objects (the original failure)", async () => {
+    const result = await jsonata(IDP_TRANSFORM).evaluate({
+      type: "gatekeeper.user.deleted",
+      data: { userId: "u1" },
+    });
+    expect(Object.getPrototypeOf(result)).toBeNull();
+
+    // Handing such a value to drizzle's values() throws before any SQL runs,
+    // which is how every transformed delivery lost its row
+    const db = drizzle({
+      client: new Pool({ connectionString: "postgres://x@127.0.0.1:1/x" }),
+    });
+    expect(() =>
+      db
+        .insert(subscriptionDeliveryTable)
+        .values({
+          subscriptionId: "s",
+          eventId: "e",
+          eventType: "t",
+          organizationId: ORG,
+          payload: result,
+        })
+        .toSQL(),
+    ).toThrow();
+  });
+
+  it("the row values the engine writes build valid SQL", async () => {
+    const h = makeHarness([200]);
+    const sub = makeSubscription();
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+    const db = drizzle({
+      client: new Pool({ connectionString: "postgres://x@127.0.0.1:1/x" }),
+    });
+    const [row] = [...h.deliveries.values()];
+    const { id: _id, ...insertValues } = row as Record<string, unknown>;
+    expect(() =>
+      db
+        .insert(subscriptionDeliveryTable)
+        // biome-ignore lint/suspicious/noExplicitAny: exercising the ORM with the captured row
+        .values(insertValues as any)
+        .toSQL(),
+    ).not.toThrow();
+    expect(() =>
+      db
+        .insert(subscriptionDeliveryAttemptTable)
+        // biome-ignore lint/suspicious/noExplicitAny: exercising the ORM with the captured row
+        .values(h.attempts[0] as any)
+        .toSQL(),
+    ).not.toThrow();
+  });
+});
+
+describe("deliverToSubscriptions", () => {
+  it("records a delivered row and one succeeded attempt for a transform subscription", async () => {
+    const h = makeHarness([200]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+
+    expect(h.requests).toHaveLength(1);
+    expect(JSON.parse(h.requests[0]!.body)).toMatchObject({
+      eventType: "user.deleted",
+      userId: "0d0eacd3-19e0-4d16-9a3b-0085266f3cdc",
+    });
+
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({
+      status: "delivered",
+      attempts: 1,
+      httpStatus: 200,
+      eventId: "811cec68-8d78-4d3c-a690-d6573640f3ba",
+    });
+    expect(h.attempts).toEqual([
+      expect.objectContaining({
+        attempt: 1,
+        outcome: "succeeded",
+        httpStatus: 200,
+        errorClass: null,
+      }),
+    ]);
+  });
+
+  it("never stores the request body, headers, or secret", async () => {
+    const h = makeHarness([503]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+
+    const stored = JSON.stringify([...h.deliveries.values(), ...h.attempts]);
+    const [row] = [...h.deliveries.values()];
+    expect(row?.payload).toBeNull();
+    expect(stored).not.toContain("test-secret");
+    expect(stored).not.toContain(h.requests[0]!.headers["x-idp-signature"]);
+    expect(stored).not.toContain('"eventType":"user.deleted"');
+  });
+
+  it("sends stable event and delivery ids on every attempt", async () => {
+    const h = makeHarness([503, 200]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    h.advance(60_000);
+    await processDueDeliveries(h.deps);
+
+    expect(h.requests).toHaveLength(2);
+    const [first, second] = h.requests;
+    expect(first!.headers["X-Vortex-Event-Id"]).toBe(
+      "811cec68-8d78-4d3c-a690-d6573640f3ba",
+    );
+    expect(second!.headers["X-Vortex-Event-Id"]).toBe(
+      first!.headers["X-Vortex-Event-Id"],
+    );
+    expect(second!.headers["X-Vortex-Delivery-Id"]).toBe(
+      first!.headers["X-Vortex-Delivery-Id"],
+    );
+    expect(first!.headers["X-Vortex-Delivery-Attempt"]).toBe("1");
+    expect(second!.headers["X-Vortex-Delivery-Attempt"]).toBe("2");
+  });
+
+  it("retries with backoff, then dead-letters after the last attempt", async () => {
+    // maxRetries 2 => 3 attempts in total
+    const h = makeHarness([503, 503, 500]);
+    const sub = makeSubscription({ maxRetries: 2 });
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({
+      status: "queued",
+      attempts: 1,
+      errorClass: "http_5xx",
+    });
+    expect(row?.nextRetryAt).toBe("2026-11-30T00:00:01.000Z");
+
+    // Not due yet: nothing is attempted
+    await processDueDeliveries(h.deps);
+    expect(h.requests).toHaveLength(1);
+
+    h.advance(1_000);
+    await processDueDeliveries(h.deps);
+    expect(row).toMatchObject({ status: "queued", attempts: 2 });
+    expect(row?.nextRetryAt).toBe("2026-11-30T00:00:03.000Z");
+
+    h.advance(2_000);
+    await processDueDeliveries(h.deps);
+    expect(row).toMatchObject({
+      status: "dlq",
+      attempts: 3,
+      httpStatus: 500,
+      errorClass: "http_5xx",
+      nextRetryAt: null,
+    });
+
+    h.advance(3_600_000);
+    await processDueDeliveries(h.deps);
+    expect(h.requests).toHaveLength(3);
+    expect(h.attempts.map((a) => [a.attempt, a.outcome, a.httpStatus])).toEqual(
+      [
+        [1, "failed", 503],
+        [2, "failed", 503],
+        [3, "failed", 500],
+      ],
+    );
+  });
+
+  it("dead-letters a blocked target without retrying", async () => {
+    const h = makeHarness([
+      new OutboundRequestBlockedError("blocked", "internal"),
+    ]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "dlq", errorClass: "blocked" });
+  });
+
+  it("dead-letters a transform failure without sending", async () => {
+    const h = makeHarness([]);
+    await deliverToSubscriptions(
+      makeEvent(),
+      [makeSubscription({ transform: "$error('boom')" })],
+      h.deps,
+    );
+    expect(h.requests).toHaveLength(0);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "dlq", errorClass: "payload" });
+    expect(String(row?.error)).not.toContain("boom");
+  });
+
+  it("still sends when the delivery cannot be recorded", async () => {
+    const h = makeHarness([200]);
+    h.deps.store.createDelivery = async () => {
+      throw new Error("db down");
+    };
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it("delivers to every subscription independently", async () => {
+    const h = makeHarness([200, 500]);
+    await deliverToSubscriptions(
+      makeEvent(),
+      [
+        makeSubscription({ id: "a", name: "a" }),
+        makeSubscription({ id: "b", name: "b" }),
+      ],
+      h.deps,
+    );
+    expect(h.deliveries.size).toBe(2);
+    expect(h.attempts).toHaveLength(2);
+  });
+});
+
+describe("processDueDeliveries", () => {
+  it("abandons a delivery whose subscription was disabled", async () => {
+    const h = makeHarness([503]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, { ...sub, enabled: false });
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    h.advance(60_000);
+    await processDueDeliveries(h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "failed", errorClass: "unavailable" });
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it("delivers a queued redelivery from its event snapshot", async () => {
+    const h = makeHarness([200]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, sub);
+    h.deliveries.set("queued", {
+      id: "queued",
+      subscriptionId: sub.id,
+      eventId: "9bae786a-7453-4c76-bfc1-25f3c3a8c7c5",
+      eventType: "gatekeeper.user.deleted",
+      organizationId: ORG,
+      event: toEventSnapshot(
+        makeEvent({ id: "9bae786a-7453-4c76-bfc1-25f3c3a8c7c5" }),
+      ),
+      payload: null,
+      status: "queued",
+      attempts: 0,
+      nextRetryAt: "2026-11-30T00:00:00.000Z",
+    });
+
+    await processDueDeliveries(h.deps);
+
+    expect(h.requests[0]!.headers["X-Vortex-Event-Id"]).toBe(
+      "9bae786a-7453-4c76-bfc1-25f3c3a8c7c5",
+    );
+    expect(h.deliveries.get("queued")).toMatchObject({
+      status: "delivered",
+      attempts: 1,
+    });
+  });
+
+  it("resends a legacy row's stored body", async () => {
+    const h = makeHarness([200]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, sub);
+    h.deliveries.set("legacy", {
+      id: "legacy",
+      subscriptionId: sub.id,
+      eventId: "e",
+      eventType: "gatekeeper.user.deleted",
+      organizationId: ORG,
+      event: null,
+      payload: { eventType: "user.deleted", userId: "u" },
+      status: "pending",
+      attempts: 1,
+      nextRetryAt: "2026-11-30T00:00:00.000Z",
+    });
+    await processDueDeliveries(h.deps);
+    expect(JSON.parse(h.requests[0]!.body)).toEqual({
+      eventType: "user.deleted",
+      userId: "u",
+    });
+    expect(h.deliveries.get("legacy")).toMatchObject({
+      status: "delivered",
+      attempts: 2,
+    });
+  });
+});
+
+describe("failure handling", () => {
+  it("retries a target whose hostname did not resolve", async () => {
+    const h = makeHarness([
+      new OutboundRequestBlockedError("no answer", "unresolvable"),
+    ]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({
+      status: "queued",
+      attempts: 1,
+      errorClass: "network",
+    });
+  });
+
+  it("treats a redirect as a failed attempt and never follows it", async () => {
+    const h = makeHarness([302]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    expect(h.requests).toHaveLength(1);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "queued", errorClass: "http_other" });
+  });
+
+  it("asks the transport not to follow redirects", async () => {
+    let seen: RequestInit | undefined;
+    const h = makeHarness([200]);
+    h.deps.send = (async (_url: string | URL, init: RequestInit = {}) => {
+      seen = init;
+      return new Response("", { status: 200 });
+    }) as DeliveryDeps["send"];
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    expect(seen?.redirect).toBe("manual");
+  });
+
+  it("a stale writer cannot overwrite a settled delivery", async () => {
+    const h = makeHarness([200]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row?.status).toBe("delivered");
+
+    const written = await h.deps.store.updateDelivery(String(row?.id), 0, {
+      status: "queued",
+    });
+    expect(written).toBe(false);
+    expect(row?.status).toBe("delivered");
+  });
+
+  it("never logs the message of a failed store write", async () => {
+    const h = makeHarness([200]);
+    const secretish = "params: user@example.com";
+    h.deps.store.createDelivery = async () => {
+      throw Object.assign(new Error(`Failed query: insert ${secretish}`), {
+        name: "DrizzleQueryError",
+      });
+    };
+    const lines: string[] = [];
+    const error = spyOn(console, "error").mockImplementation((line) => {
+      lines.push(String(line));
+    });
+    try {
+      process.env.LOG_LEVEL = "debug";
+      await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    } finally {
+      error.mockRestore();
+    }
+    expect(lines.join("\n")).not.toContain("user@example.com");
+  });
+
+  it("abandons a delivery whose subscription moved to another organization", async () => {
+    const h = makeHarness([503]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, { ...sub, organizationId: "other-org" });
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    h.advance(60_000);
+    await processDueDeliveries(h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "failed", errorClass: "unavailable" });
+    expect(h.requests).toHaveLength(1);
+  });
+});
+
+describe("retry policy", () => {
+  it("bounds total attempts", () => {
+    expect(maxAttemptsFor({ maxRetries: 0 })).toBe(1);
+    expect(maxAttemptsFor({ maxRetries: 5 })).toBe(6);
+    expect(maxAttemptsFor({ maxRetries: 1000 })).toBe(MAX_ATTEMPTS_CAP);
+    expect(maxAttemptsFor({ maxRetries: -3 })).toBe(1);
+  });
+
+  it("backs off exponentially with a floor, a cap, and jitter", () => {
+    const sub = { initialBackoffMs: 1000, backoffMultiplier: 2 };
+    const mid = () => 0.5;
+    expect(backoffDelayMs(1, sub, mid)).toBe(1000);
+    expect(backoffDelayMs(2, sub, mid)).toBe(2000);
+    expect(backoffDelayMs(5, sub, mid)).toBe(16000);
+    expect(backoffDelayMs(40, sub, mid)).toBe(3_600_000);
+    expect(backoffDelayMs(1, { ...sub, initialBackoffMs: 0 }, mid)).toBe(1000);
+    expect(backoffDelayMs(2, sub, () => 0)).toBe(1600);
+    expect(backoffDelayMs(2, sub, () => 1)).toBe(2400);
+  });
+});
+
+describe("classifyError", () => {
+  it("classifies timeouts and network errors without echoing messages", () => {
+    const timeout = new DOMException("The operation timed out", "TimeoutError");
+    expect(classifyError(timeout).errorClass).toBe("timeout");
+
+    const net = Object.assign(
+      new TypeError("fetch failed https://x.test/?token=SECRET"),
+      { code: "ECONNREFUSED" },
+    );
+    const classified = classifyError(net);
+    expect(classified.errorClass).toBe("network");
+    expect(classified.error).toBe("TypeError: ECONNREFUSED");
+    expect(classified.error).not.toContain("SECRET");
+  });
+});
+
+describe("buildPayloadBody", () => {
+  it("builds an envelope with the event id", async () => {
+    const body = await buildPayloadBody(toEventSnapshot(makeEvent()), {
+      payloadMode: "envelope",
+      transform: null,
+    });
+    expect(JSON.parse(body)).toMatchObject({
+      id: "811cec68-8d78-4d3c-a690-d6573640f3ba",
+      type: "gatekeeper.user.deleted",
+    });
+  });
+});
