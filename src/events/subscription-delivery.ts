@@ -4,9 +4,9 @@
  * Delivers events to webhook subscribers via HMAC-signed HTTP POSTs.
  *
  * Every delivery is a `subscription_delivery` row created before the first
- * attempt (status `queued` until it settles), and every HTTP attempt is a `subscription_delivery_attempt` row
- * (outcome, HTTP status, attempt number, timings, error class; never the
- * request body, headers, or secret). A failed attempt is retried with capped,
+ * attempt (status `queued` until it settles), and every HTTP attempt is a
+ * `subscription_delivery_attempt` row (outcome, HTTP status, attempt number,
+ * timings, error class; never the request body, headers, or secret). A failed attempt is retried with capped,
  * jittered exponential backoff up to a bounded number of attempts, then the
  * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line
  * and a Sentry event. Failures to record are logged, never swallowed.
@@ -860,23 +860,33 @@ const processDueDeliveries = async (
           delivery.subscriptionId,
         );
 
-        if (
-          !subscription?.enabled ||
-          subscription.organizationId !== delivery.organizationId
-        ) {
+        const orgMismatch =
+          !!subscription &&
+          subscription.organizationId !== delivery.organizationId;
+        if (!subscription?.enabled || orgMismatch) {
           await recordSafely("delivery", context, () =>
             deps.store.updateDelivery(delivery.id, delivery.attempts, {
               status: "failed",
               errorClass: "unavailable",
-              error: "Subscription disabled or deleted",
+              error: orgMismatch
+                ? "Subscription belongs to another organization"
+                : "Subscription disabled or deleted",
               nextRetryAt: null,
               completedAt: deps.now().toISOString(),
             }),
           );
-          logger.warn(
-            "Subscription delivery abandoned, subscription disabled or deleted",
-            context,
-          );
+          if (orgMismatch) {
+            // Never expected: a delivery must not cross organizations
+            logger.error(
+              "Subscription delivery abandoned, organization mismatch",
+              context,
+            );
+          } else {
+            logger.warn(
+              "Subscription delivery abandoned, subscription disabled or deleted",
+              context,
+            );
+          }
           return;
         }
 
