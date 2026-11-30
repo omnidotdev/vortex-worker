@@ -38,13 +38,18 @@ const MAX_REMEMBERED = 10_000;
 /**
  * Parse a raw entitlement value into a numeric limit.
  *
- * Returns `null` when the value is absent or unparseable so the caller falls
- * back to the tier default rather than treating garbage as unlimited
+ * Aether returns entitlement values as raw JSON, so a limit arrives as a
+ * number (`-1`, `250000`) even though the shared billing type declares a
+ * string; both shapes are accepted, plus booleans and the `unlimited`
+ * sentinel. Returns `null` when the value is absent or unparseable so the
+ * caller falls back to the tier default rather than treating garbage as
+ * unlimited
  */
-export const parseLimitValue = (
-  value: string | null | undefined,
-): number | null => {
+export const parseLimitValue = (value: unknown): number | null => {
   if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "number") return limitFromNumber(value);
+  if (typeof value !== "string") return null;
 
   const normalized = value.trim().toLowerCase();
 
@@ -53,8 +58,11 @@ export const parseLimitValue = (
   if (normalized === "true") return 1;
   if (normalized === "false") return 0;
 
-  const num = Number(normalized);
+  return limitFromNumber(Number(normalized));
+};
 
+/** A numeric limit: `-1` is unlimited, any other negative or non-finite is invalid */
+const limitFromNumber = (num: number): number | null => {
   if (!Number.isFinite(num)) return null;
   if (num === UNLIMITED) return UNLIMITED;
   if (num < 0) return null;
@@ -67,11 +75,12 @@ export const tierOf = (
   entitlements: EntitlementsResponse | null,
   appId: string,
 ): Tier => {
-  const raw = entitlements?.entitlements.find(
+  // Typed as a string, but read defensively since Aether sends raw JSON
+  const raw: unknown = entitlements?.entitlements.find(
     (e) => e.featureKey === `${appId}:tier` || e.featureKey === "tier",
   )?.value;
 
-  return (TIERS as readonly string[]).includes(raw ?? "")
+  return typeof raw === "string" && (TIERS as readonly string[]).includes(raw)
     ? (raw as Tier)
     : "free";
 };
