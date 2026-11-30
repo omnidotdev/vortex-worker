@@ -2,19 +2,192 @@
  * Subscription delivery engine.
  *
  * Delivers events to webhook subscribers via HMAC-signed HTTP POSTs.
- * Handles retries with exponential backoff and moves to DLQ on exhaustion.
+ *
+ * Every delivery is a `subscription_delivery` row created before the first
+ * attempt, and every HTTP attempt is a `subscription_delivery_attempt` row
+ * (outcome, HTTP status, attempt number, timings, error class; never the
+ * request body, headers, or secret). A failed attempt is retried with capped,
+ * jittered exponential backoff up to a bounded number of attempts, then the
+ * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line
+ * and a Sentry event. Failures to record are logged, never swallowed.
+ *
+ * Receivers get a stable `X-Vortex-Event-Id` and `X-Vortex-Delivery-Id` on
+ * every attempt so they can dedupe retries and redeliveries.
  */
 
 import { getDb } from "db";
-import { eventSubscriptionTable, subscriptionDeliveryTable } from "db/schema";
-import { and, eq, lte } from "drizzle-orm";
+import {
+  eventSubscriptionTable,
+  subscriptionDeliveryAttemptTable,
+  subscriptionDeliveryTable,
+} from "db/schema";
+import { and, asc, eq, inArray, lte } from "drizzle-orm";
 import jsonata from "jsonata";
 
 import logger from "lib/logger";
-import { guardedFetch } from "lib/ssrf";
+import Sentry from "lib/sentry";
+import { OutboundRequestBlockedError, guardedFetch } from "lib/ssrf";
 
 import type { EventSubscription } from "db/schema";
 import type { OmniEvent } from "./types";
+
+/** Per-attempt HTTP timeout */
+const ATTEMPT_TIMEOUT_MS = 10_000;
+/** JSONata transform timeout */
+const TRANSFORM_TIMEOUT_MS = 5_000;
+/** Hard ceiling on attempts per delivery, whatever the subscription asks */
+export const MAX_ATTEMPTS_CAP = 10;
+/** Backoff floor and ceiling */
+const MIN_BACKOFF_MS = 1_000;
+const MAX_BACKOFF_MS = 60 * 60 * 1000;
+/**
+ * How long a claimed delivery stays hidden from other pollers while its
+ * attempt is in flight. Longer than one attempt (transform + HTTP timeout),
+ * so a crashed worker's claim simply expires and the delivery is retried
+ */
+const CLAIM_LEASE_MS = 2 * 60 * 1000;
+/** Retry poller cadence and batch size */
+const POLL_INTERVAL_MS = 5_000;
+const POLL_BATCH_SIZE = 50;
+/** Longest stored error message */
+const MAX_ERROR_LENGTH = 300;
+
+/**
+ * Why an attempt failed. `payload` and `blocked` are permanent (retrying
+ * cannot help); `unavailable` means the subscription was disabled or deleted
+ */
+export type DeliveryErrorClass =
+  | "http_4xx"
+  | "http_5xx"
+  | "http_other"
+  | "timeout"
+  | "network"
+  | "blocked"
+  | "payload"
+  | "unavailable";
+
+const PERMANENT_ERROR_CLASSES: ReadonlySet<DeliveryErrorClass> = new Set([
+  "payload",
+  "blocked",
+]);
+
+/**
+ * Source event snapshot stored on the delivery row. Each attempt rebuilds the
+ * request body from it, so the body itself is never persisted
+ */
+export type DeliveryEventSnapshot = Pick<
+  OmniEvent,
+  | "specversion"
+  | "id"
+  | "type"
+  | "source"
+  | "subject"
+  | "data"
+  | "timestamp"
+  | "organizationId"
+  | "correlationId"
+>;
+
+/** A delivery row as the engine needs it */
+export type DeliveryRecord = {
+  id: string;
+  subscriptionId: string;
+  eventId: string;
+  eventType: string;
+  organizationId: string;
+  attempts: number;
+  event: unknown;
+  /** Legacy stored body, only on rows created before event snapshots */
+  payload: unknown;
+};
+
+/** Outcome of one HTTP attempt */
+export type AttemptResult =
+  | { outcome: "succeeded"; httpStatus: number }
+  | {
+      outcome: "failed";
+      httpStatus: number | null;
+      errorClass: DeliveryErrorClass;
+      error: string;
+    };
+
+type TimedAttemptResult = AttemptResult & {
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+};
+
+/** Persistence the engine needs, injectable for tests */
+export type DeliveryStore = {
+  createDelivery: (values: {
+    subscriptionId: string;
+    eventId: string;
+    eventType: string;
+    organizationId: string;
+    event: DeliveryEventSnapshot;
+    nextRetryAt: string;
+  }) => Promise<{ id: string }>;
+  recordAttempt: (values: {
+    deliveryId: string;
+    subscriptionId: string;
+    organizationId: string;
+    attempt: number;
+    outcome: "succeeded" | "failed";
+    httpStatus: number | null;
+    errorClass: DeliveryErrorClass | null;
+    error: string | null;
+    durationMs: number;
+    startedAt: string;
+    finishedAt: string;
+  }) => Promise<void>;
+  updateDelivery: (
+    id: string,
+    patch: {
+      status?: "pending" | "delivered" | "dlq" | "failed";
+      attempts?: number;
+      httpStatus?: number | null;
+      errorClass?: DeliveryErrorClass | null;
+      error?: string | null;
+      lastAttemptAt?: string;
+      nextRetryAt?: string | null;
+      completedAt?: string | null;
+    },
+  ) => Promise<void>;
+  /** Atomically claim due pending deliveries, leasing them until `leaseUntil` */
+  claimDue: (
+    now: Date,
+    leaseUntil: Date,
+    limit: number,
+  ) => Promise<DeliveryRecord[]>;
+  getSubscription: (id: string) => Promise<EventSubscription | undefined>;
+};
+
+/** Dependencies of the engine, injectable for tests */
+export type DeliveryDeps = {
+  store: DeliveryStore;
+  send: typeof guardedFetch;
+  now: () => Date;
+  random: () => number;
+};
+
+/** Typed error for HTTP delivery failures with status code */
+class DeliveryHttpError extends Error {
+  readonly httpStatus: number;
+
+  constructor(httpStatus: number) {
+    super(`HTTP ${httpStatus}`);
+    this.name = "DeliveryHttpError";
+    this.httpStatus = httpStatus;
+  }
+}
+
+/** Typed error for a request body that could not be built */
+class DeliveryPayloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeliveryPayloadError";
+  }
+}
 
 /**
  * Sign a payload string with HMAC-SHA256.
@@ -42,368 +215,683 @@ const signPayload = async (
 };
 
 /**
- * Calculate the next retry time using exponential backoff.
+ * Total attempts allowed for a subscription: the first attempt plus
+ * `maxRetries` retries, clamped to [1, MAX_ATTEMPTS_CAP]
  */
-const calculateBackoff = (
-  attempts: number,
-  initialMs: number,
-  multiplier: number,
-): Date => {
-  const delayMs = initialMs * multiplier ** attempts;
-  return new Date(Date.now() + delayMs);
+export const maxAttemptsFor = (subscription: { maxRetries: number }): number =>
+  Math.min(
+    Math.max(Math.trunc(subscription.maxRetries) + 1, 1),
+    MAX_ATTEMPTS_CAP,
+  );
+
+/**
+ * Delay before the retry that follows attempt number `attemptsMade`:
+ * exponential from the subscription's initial backoff, floored, capped, with
+ * +/-20% jitter so retries of one outage do not arrive in lockstep
+ */
+export const backoffDelayMs = (
+  attemptsMade: number,
+  subscription: { initialBackoffMs: number; backoffMultiplier: number },
+  random: () => number = Math.random,
+): number => {
+  const initial = Math.max(subscription.initialBackoffMs, MIN_BACKOFF_MS);
+  const multiplier = Math.max(subscription.backoffMultiplier, 1);
+  const exponent = Math.max(attemptsMade - 1, 0);
+  const base = Math.min(initial * multiplier ** exponent, MAX_BACKOFF_MS);
+  const jittered = base * (0.8 + 0.4 * random());
+  return Math.round(Math.min(jittered, MAX_BACKOFF_MS));
+};
+
+/** Map an HTTP status to its error class */
+const httpErrorClass = (status: number): DeliveryErrorClass => {
+  if (status >= 500) return "http_5xx";
+  if (status >= 400) return "http_4xx";
+  return "http_other";
 };
 
 /**
- * Build the delivery payload based on subscription configuration.
+ * Classify a failed attempt and produce a body-free, secret-free message.
+ * Raw exception messages are not stored: a fetch error can echo the target
+ * URL (which may carry a token) and a transform error can echo payload values
  */
-const buildPayload = async (
-  event: OmniEvent,
-  subscription: EventSubscription,
-): Promise<unknown> => {
-  let payload: unknown;
+export const classifyError = (
+  err: unknown,
+): {
+  errorClass: DeliveryErrorClass;
+  httpStatus: number | null;
+  error: string;
+} => {
+  if (err instanceof DeliveryHttpError) {
+    return {
+      errorClass: httpErrorClass(err.httpStatus),
+      httpStatus: err.httpStatus,
+      error: `HTTP ${err.httpStatus}`,
+    };
+  }
+  if (err instanceof DeliveryPayloadError) {
+    return { errorClass: "payload", httpStatus: null, error: err.message };
+  }
+  if (err instanceof OutboundRequestBlockedError) {
+    return {
+      errorClass: "blocked",
+      httpStatus: null,
+      error: `Target refused by the outbound guard (${err.reason})`,
+    };
+  }
+  const name = err instanceof Error ? err.name : "Error";
+  if (name === "TimeoutError" || name === "AbortError") {
+    return {
+      errorClass: "timeout",
+      httpStatus: null,
+      error: `Timed out after ${ATTEMPT_TIMEOUT_MS}ms`,
+    };
+  }
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code: unknown }).code)
+      : undefined;
+  return {
+    errorClass: "network",
+    httpStatus: null,
+    error: (code ? `${name}: ${code}` : name).slice(0, MAX_ERROR_LENGTH),
+  };
+};
 
-  if (subscription.payloadMode === "envelope") {
-    payload = {
-      specversion: "1.0",
+/**
+ * Snapshot the fields of an event that payload building needs, as plain JSON
+ * (prototype-free values from upstream parsers are normalized here)
+ */
+export const toEventSnapshot = (event: OmniEvent): DeliveryEventSnapshot =>
+  JSON.parse(
+    JSON.stringify({
+      specversion: event.specversion,
       id: event.id,
       type: event.type,
       source: event.source,
       subject: event.subject,
-      time: event.timestamp,
       data: event.data,
-      organizationid: event.organizationId,
-      correlationid: event.correlationId,
-    };
-  } else {
-    payload = event.data;
-  }
+      timestamp: event.timestamp,
+      organizationId: event.organizationId,
+      correlationId: event.correlationId,
+    }),
+  );
 
-  // Apply JSONata transform if configured (with 5s timeout)
-  if (subscription.transform) {
-    const expression = jsonata(subscription.transform);
-    payload = await Promise.race([
-      expression.evaluate(payload),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("JSONata transform timed out")),
-          5000,
-        ),
-      ),
-    ]);
+/** Validate a stored snapshot, returning null when unusable */
+const parseSnapshot = (value: unknown): DeliveryEventSnapshot | null => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (
+    typeof v.id !== "string" ||
+    typeof v.type !== "string" ||
+    typeof v.source !== "string" ||
+    typeof v.organizationId !== "string" ||
+    !v.data ||
+    typeof v.data !== "object"
+  ) {
+    return null;
   }
-
-  return payload;
+  return v as unknown as DeliveryEventSnapshot;
 };
 
 /**
- * Deliver a single event to a single subscription endpoint.
+ * Build the serialized request body for a subscription. JSON.stringify is the
+ * normalization point: JSONata results are null-prototype objects, which are
+ * fine to serialize but must never be handed to the ORM
  */
-const deliverToSubscription = async (
-  event: OmniEvent,
-  subscription: EventSubscription,
-): Promise<void> => {
-  const db = getDb();
-  const deliveryId = crypto.randomUUID();
+export const buildPayloadBody = async (
+  event: DeliveryEventSnapshot,
+  subscription: Pick<EventSubscription, "payloadMode" | "transform">,
+): Promise<string> => {
+  let payload: unknown =
+    subscription.payloadMode === "envelope"
+      ? {
+          specversion: "1.0",
+          id: event.id,
+          type: event.type,
+          source: event.source,
+          subject: event.subject,
+          time: event.timestamp,
+          data: event.data,
+          organizationid: event.organizationId,
+          correlationid: event.correlationId,
+        }
+      : event.data;
 
-  // Build payload before delivery attempt so it's available for storage on failure
-  let deliveryPayload: unknown;
-  let payloadStr: string | undefined;
-  try {
-    deliveryPayload = await buildPayload(event, subscription);
-    payloadStr = JSON.stringify(deliveryPayload);
-  } catch (buildErr) {
-    logger.warn("Failed to build delivery payload", {
-      subscriptionId: subscription.id,
-      eventType: event.type,
-      error: buildErr instanceof Error ? buildErr.message : String(buildErr),
-    });
+  if (subscription.transform) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expression = jsonata(subscription.transform);
+      payload = await Promise.race([
+        expression.evaluate(payload),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new DeliveryPayloadError("Transform timed out")),
+            TRANSFORM_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof DeliveryPayloadError) throw err;
+      // JSONata error codes (e.g. T2001) identify the failure without echoing
+      // payload values
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? ` (${String((err as { code: unknown }).code)})`
+          : "";
+      throw new DeliveryPayloadError(`Transform failed${code}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
+  const body = JSON.stringify(payload ?? null);
+  if (body === undefined) {
+    throw new DeliveryPayloadError("Payload is not serializable");
+  }
+  return body;
+};
+
+/**
+ * Make one HTTP attempt. Never throws: every failure becomes a classified
+ * result. `body` is a prebuilt legacy body; otherwise it is built from the
+ * snapshot
+ */
+const attemptDelivery = async (
+  deps: DeliveryDeps,
+  delivery: { id: string; eventId: string; eventType: string },
+  subscription: EventSubscription,
+  source: { snapshot: DeliveryEventSnapshot } | { body: string },
+  attempt: number,
+): Promise<TimedAttemptResult> => {
+  const started = deps.now();
+  let result: AttemptResult;
+
   try {
-    if (!payloadStr) throw new Error("Failed to build delivery payload");
-    const hex = await signPayload(subscription.hmacSecret, payloadStr);
+    const body =
+      "body" in source
+        ? source.body
+        : await buildPayloadBody(source.snapshot, subscription);
+    const signature = await signPayload(subscription.hmacSecret, body);
 
     // Outbound guard: http(s) only, resolved address vetted and pinned,
     // redirects re-vetted. Only platform subscriptions may use the internal
     // host whitelist
-    const response = await guardedFetch(
+    const response = await deps.send(
       subscription.targetUrl,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          [subscription.signatureHeader]: hex,
-          "X-Vortex-Event-Type": event.type,
-          "X-Vortex-Delivery-Id": deliveryId,
+          [subscription.signatureHeader]: signature,
+          "X-Vortex-Event-Type": delivery.eventType,
+          // Stable across attempts and redeliveries, for receiver dedupe
+          "X-Vortex-Event-Id": delivery.eventId,
+          "X-Vortex-Delivery-Id": delivery.id,
+          "X-Vortex-Delivery-Attempt": String(attempt),
         },
-        body: payloadStr,
-        signal: AbortSignal.timeout(10000),
+        body,
+        signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
       },
       { organizationId: subscription.organizationId },
     );
 
-    if (response.ok) {
-      await db.insert(subscriptionDeliveryTable).values({
-        subscriptionId: subscription.id,
-        eventId: event.id,
-        eventType: event.type,
-        organizationId: event.organizationId,
-        payload: deliveryPayload,
-        status: "delivered",
-        attempts: 1,
-        httpStatus: response.status,
-        completedAt: new Date().toISOString(),
-      });
+    // The response body is never read or stored; release the connection
+    await response.body?.cancel().catch(() => undefined);
 
-      logger.info("Subscription delivery succeeded", {
-        deliveryId,
-        subscriptionId: subscription.id,
-        eventType: event.type,
-        httpStatus: response.status,
-      });
-    } else {
-      throw new DeliveryError(
-        `HTTP ${response.status}: ${response.statusText}`,
-        response.status,
-      );
-    }
+    if (!response.ok) throw new DeliveryHttpError(response.status);
+    result = { outcome: "succeeded", httpStatus: response.status };
   } catch (err) {
-    const httpStatus =
-      err instanceof DeliveryError ? err.httpStatus : undefined;
-    const errorMsg =
-      err instanceof Error
-        ? err.message.slice(0, 500)
-        : String(err).slice(0, 500);
+    result = { outcome: "failed", ...classifyError(err) };
+  }
 
-    // First attempt failed, schedule retry or DLQ
-    if (subscription.maxRetries > 0) {
-      await db.insert(subscriptionDeliveryTable).values({
-        subscriptionId: subscription.id,
-        eventId: event.id,
-        eventType: event.type,
-        organizationId: event.organizationId,
-        payload: deliveryPayload,
-        status: "pending",
-        attempts: 1,
-        httpStatus,
-        error: errorMsg,
-        nextRetryAt: calculateBackoff(
-          0,
-          subscription.initialBackoffMs,
-          subscription.backoffMultiplier,
-        ).toISOString(),
-      });
-    } else {
-      await db.insert(subscriptionDeliveryTable).values({
-        subscriptionId: subscription.id,
-        eventId: event.id,
-        eventType: event.type,
-        organizationId: event.organizationId,
-        payload: deliveryPayload,
-        status: "dlq",
-        attempts: 1,
-        httpStatus,
-        error: errorMsg,
-        completedAt: new Date().toISOString(),
-      });
-    }
+  const finished = deps.now();
+  return {
+    ...result,
+    startedAt: started.toISOString(),
+    finishedAt: finished.toISOString(),
+    durationMs: Math.max(finished.getTime() - started.getTime(), 0),
+  };
+};
 
-    logger.warn("Subscription delivery failed, scheduled retry", {
-      deliveryId,
-      subscriptionId: subscription.id,
-      eventType: event.type,
-      error: errorMsg,
+/** Report a delivery that will not be attempted again */
+const surfaceFinalFailure = (details: {
+  deliveryId: string;
+  subscriptionId: string;
+  subscriptionName?: string;
+  eventId: string;
+  eventType: string;
+  attempts: number;
+  httpStatus: number | null;
+  errorClass: DeliveryErrorClass;
+  error: string;
+}): void => {
+  logger.error("Subscription delivery dead-lettered", details);
+  Sentry.captureMessage("Subscription delivery dead-lettered", {
+    level: "error",
+    tags: {
+      subscriptionId: details.subscriptionId,
+      eventType: details.eventType,
+      errorClass: details.errorClass,
+    },
+    extra: {
+      deliveryId: details.deliveryId,
+      eventId: details.eventId,
+      attempts: details.attempts,
+      httpStatus: details.httpStatus,
+    },
+  });
+};
+
+/** Run a store write, logging (never swallowing) a failure */
+const recordSafely = async (
+  what: string,
+  context: Record<string, unknown>,
+  write: () => Promise<void>,
+): Promise<void> => {
+  try {
+    await write();
+  } catch (err) {
+    logger.error(`Failed to record subscription ${what}`, {
+      ...context,
+      error: err instanceof Error ? err.message : String(err),
     });
   }
 };
 
 /**
- * Deliver an event to all matching subscriptions.
- * Fire-and-forget per subscription, failures are handled individually.
+ * Attempt a recorded delivery once and advance its state: delivered, retry
+ * scheduled, or dead-lettered
+ */
+const runAttempt = async (
+  deps: DeliveryDeps,
+  delivery: DeliveryRecord,
+  subscription: EventSubscription,
+  source: { snapshot: DeliveryEventSnapshot } | { body: string },
+): Promise<void> => {
+  const attempt = delivery.attempts + 1;
+  const result = await attemptDelivery(
+    deps,
+    delivery,
+    subscription,
+    source,
+    attempt,
+  );
+  const context = {
+    deliveryId: delivery.id,
+    subscriptionId: subscription.id,
+    eventId: delivery.eventId,
+    eventType: delivery.eventType,
+    attempt,
+  };
+
+  await recordSafely("delivery attempt", context, () =>
+    deps.store.recordAttempt({
+      deliveryId: delivery.id,
+      subscriptionId: subscription.id,
+      organizationId: delivery.organizationId,
+      attempt,
+      outcome: result.outcome,
+      httpStatus: result.httpStatus,
+      errorClass: result.outcome === "failed" ? result.errorClass : null,
+      error: result.outcome === "failed" ? result.error : null,
+      durationMs: result.durationMs,
+      startedAt: result.startedAt,
+      finishedAt: result.finishedAt,
+    }),
+  );
+
+  if (result.outcome === "succeeded") {
+    await recordSafely("delivery", context, () =>
+      deps.store.updateDelivery(delivery.id, {
+        status: "delivered",
+        attempts: attempt,
+        httpStatus: result.httpStatus,
+        errorClass: null,
+        error: null,
+        lastAttemptAt: result.finishedAt,
+        nextRetryAt: null,
+        completedAt: result.finishedAt,
+      }),
+    );
+    logger.info("Subscription delivery succeeded", {
+      ...context,
+      httpStatus: result.httpStatus,
+    });
+    return;
+  }
+
+  const final =
+    PERMANENT_ERROR_CLASSES.has(result.errorClass) ||
+    attempt >= maxAttemptsFor(subscription);
+
+  if (final) {
+    await recordSafely("delivery", context, () =>
+      deps.store.updateDelivery(delivery.id, {
+        status: "dlq",
+        attempts: attempt,
+        httpStatus: result.httpStatus,
+        errorClass: result.errorClass,
+        error: result.error,
+        lastAttemptAt: result.finishedAt,
+        nextRetryAt: null,
+        completedAt: result.finishedAt,
+      }),
+    );
+    surfaceFinalFailure({
+      deliveryId: delivery.id,
+      subscriptionId: subscription.id,
+      subscriptionName: subscription.name,
+      eventId: delivery.eventId,
+      eventType: delivery.eventType,
+      attempts: attempt,
+      httpStatus: result.httpStatus,
+      errorClass: result.errorClass,
+      error: result.error,
+    });
+    return;
+  }
+
+  const delayMs = backoffDelayMs(attempt, subscription, deps.random);
+  const nextRetryAt = new Date(deps.now().getTime() + delayMs).toISOString();
+  await recordSafely("delivery", context, () =>
+    deps.store.updateDelivery(delivery.id, {
+      status: "pending",
+      attempts: attempt,
+      httpStatus: result.httpStatus,
+      errorClass: result.errorClass,
+      error: result.error,
+      lastAttemptAt: result.finishedAt,
+      nextRetryAt,
+    }),
+  );
+  logger.warn("Subscription delivery failed, retry scheduled", {
+    ...context,
+    httpStatus: result.httpStatus,
+    errorClass: result.errorClass,
+    nextRetryAt,
+  });
+};
+
+/**
+ * Deliver an event to a single subscription: record the delivery, then make
+ * the first attempt. If the delivery cannot be recorded the event is still
+ * sent once (losing it would be worse), and the gap is logged as an error
+ */
+const deliverToSubscription = async (
+  deps: DeliveryDeps,
+  event: OmniEvent,
+  subscription: EventSubscription,
+): Promise<void> => {
+  const snapshot = toEventSnapshot(event);
+  const leaseUntil = new Date(deps.now().getTime() + CLAIM_LEASE_MS);
+
+  let deliveryId: string;
+  try {
+    ({ id: deliveryId } = await deps.store.createDelivery({
+      subscriptionId: subscription.id,
+      eventId: event.id,
+      eventType: event.type,
+      organizationId: event.organizationId,
+      event: snapshot,
+      nextRetryAt: leaseUntil.toISOString(),
+    }));
+  } catch (err) {
+    const untrackedId = crypto.randomUUID();
+    logger.error("Failed to record subscription delivery, sending untracked", {
+      deliveryId: untrackedId,
+      subscriptionId: subscription.id,
+      eventId: event.id,
+      eventType: event.type,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    const result = await attemptDelivery(
+      deps,
+      { id: untrackedId, eventId: event.id, eventType: event.type },
+      subscription,
+      { snapshot },
+      1,
+    );
+    if (result.outcome === "failed") {
+      surfaceFinalFailure({
+        deliveryId: untrackedId,
+        subscriptionId: subscription.id,
+        subscriptionName: subscription.name,
+        eventId: event.id,
+        eventType: event.type,
+        attempts: 1,
+        httpStatus: result.httpStatus,
+        errorClass: result.errorClass,
+        error: result.error,
+      });
+    }
+    return;
+  }
+
+  await runAttempt(
+    deps,
+    {
+      id: deliveryId,
+      subscriptionId: subscription.id,
+      eventId: event.id,
+      eventType: event.type,
+      organizationId: event.organizationId,
+      attempts: 0,
+      event: snapshot,
+      payload: null,
+    },
+    subscription,
+    { snapshot },
+  );
+};
+
+/** Drizzle-backed store */
+const createDbStore = (): DeliveryStore => ({
+  createDelivery: async (values) => {
+    const [row] = await getDb()
+      .insert(subscriptionDeliveryTable)
+      .values({ ...values, status: "pending", attempts: 0 })
+      .returning({ id: subscriptionDeliveryTable.id });
+    if (!row) throw new Error("Delivery insert returned no row");
+    return row;
+  },
+  recordAttempt: async (values) => {
+    await getDb().insert(subscriptionDeliveryAttemptTable).values(values);
+  },
+  updateDelivery: async (id, patch) => {
+    await getDb()
+      .update(subscriptionDeliveryTable)
+      .set(patch)
+      .where(eq(subscriptionDeliveryTable.id, id));
+  },
+  claimDue: async (now, leaseUntil, limit) => {
+    const db = getDb();
+    // One statement claims the batch: the subquery row-locks due rows
+    // (skipping rows another poller holds) and the update pushes them past
+    // `now`, so concurrent pollers never claim the same delivery
+    const due = db
+      .select({ id: subscriptionDeliveryTable.id })
+      .from(subscriptionDeliveryTable)
+      .where(
+        and(
+          eq(subscriptionDeliveryTable.status, "pending"),
+          lte(subscriptionDeliveryTable.nextRetryAt, now.toISOString()),
+        ),
+      )
+      .orderBy(asc(subscriptionDeliveryTable.nextRetryAt))
+      .limit(limit)
+      .for("update", { skipLocked: true });
+
+    return db
+      .update(subscriptionDeliveryTable)
+      .set({ nextRetryAt: leaseUntil.toISOString() })
+      .where(inArray(subscriptionDeliveryTable.id, due))
+      .returning({
+        id: subscriptionDeliveryTable.id,
+        subscriptionId: subscriptionDeliveryTable.subscriptionId,
+        eventId: subscriptionDeliveryTable.eventId,
+        eventType: subscriptionDeliveryTable.eventType,
+        organizationId: subscriptionDeliveryTable.organizationId,
+        attempts: subscriptionDeliveryTable.attempts,
+        event: subscriptionDeliveryTable.event,
+        payload: subscriptionDeliveryTable.payload,
+      });
+  },
+  getSubscription: async (id) => {
+    const [subscription] = await getDb()
+      .select()
+      .from(eventSubscriptionTable)
+      .where(eq(eventSubscriptionTable.id, id))
+      .limit(1);
+    return subscription;
+  },
+});
+
+let defaultDeps: DeliveryDeps | undefined;
+
+const getDefaultDeps = (): DeliveryDeps => {
+  defaultDeps ??= {
+    store: createDbStore(),
+    send: guardedFetch,
+    now: () => new Date(),
+    random: Math.random,
+  };
+  return defaultDeps;
+};
+
+/**
+ * Deliver an event to all matching subscriptions, concurrently. Each
+ * subscription's failures are handled individually; anything that still
+ * escapes is logged rather than dropped
  */
 const deliverToSubscriptions = async (
   event: OmniEvent,
   subscriptions: EventSubscription[],
+  deps: DeliveryDeps = getDefaultDeps(),
 ): Promise<void> => {
-  await Promise.allSettled(
-    subscriptions.map((sub) => deliverToSubscription(event, sub)),
+  const results = await Promise.allSettled(
+    subscriptions.map((sub) => deliverToSubscription(deps, event, sub)),
   );
+  results.forEach((result, i) => {
+    if (result.status === "rejected") {
+      logger.error("Subscription delivery crashed", {
+        subscriptionId: subscriptions[i]?.id,
+        eventId: event.id,
+        eventType: event.type,
+        error:
+          result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason),
+      });
+    }
+  });
 };
 
 /**
- * Retry poller that processes pending deliveries whose retry time has arrived.
- * Runs on a 5-second interval alongside the event consumer.
+ * One retry-poller pass: claim due deliveries (retries and queued
+ * redeliveries) and attempt each once
+ */
+const processDueDeliveries = async (
+  deps: DeliveryDeps = getDefaultDeps(),
+): Promise<number> => {
+  const now = deps.now();
+  const claimed = await deps.store.claimDue(
+    now,
+    new Date(now.getTime() + CLAIM_LEASE_MS),
+    POLL_BATCH_SIZE,
+  );
+
+  await Promise.allSettled(
+    claimed.map(async (delivery) => {
+      const context = {
+        deliveryId: delivery.id,
+        subscriptionId: delivery.subscriptionId,
+        eventId: delivery.eventId,
+        eventType: delivery.eventType,
+      };
+      try {
+        const subscription = await deps.store.getSubscription(
+          delivery.subscriptionId,
+        );
+
+        if (!subscription?.enabled) {
+          await recordSafely("delivery", context, () =>
+            deps.store.updateDelivery(delivery.id, {
+              status: "failed",
+              errorClass: "unavailable",
+              error: "Subscription disabled or deleted",
+              nextRetryAt: null,
+              completedAt: deps.now().toISOString(),
+            }),
+          );
+          logger.warn(
+            "Subscription delivery abandoned, subscription disabled or deleted",
+            context,
+          );
+          return;
+        }
+
+        const snapshot = parseSnapshot(delivery.event);
+        if (snapshot) {
+          await runAttempt(deps, delivery, subscription, { snapshot });
+        } else if (
+          delivery.payload !== null &&
+          delivery.payload !== undefined
+        ) {
+          // Legacy row from before event snapshots: resend its stored body
+          await runAttempt(deps, delivery, subscription, {
+            body: JSON.stringify(delivery.payload),
+          });
+        } else {
+          await recordSafely("delivery", context, () =>
+            deps.store.updateDelivery(delivery.id, {
+              status: "dlq",
+              errorClass: "payload",
+              error: "Delivery has no event to send",
+              nextRetryAt: null,
+              completedAt: deps.now().toISOString(),
+            }),
+          );
+          surfaceFinalFailure({
+            ...context,
+            subscriptionName: subscription.name,
+            attempts: delivery.attempts,
+            httpStatus: null,
+            errorClass: "payload",
+            error: "Delivery has no event to send",
+          });
+        }
+      } catch (err) {
+        logger.error("Subscription delivery retry crashed", {
+          ...context,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }),
+  );
+
+  return claimed.length;
+};
+
+/**
+ * Retry poller that processes pending deliveries whose retry time has
+ * arrived. Passes never overlap within a process; across processes the
+ * atomic claim keeps each delivery with one poller
  */
 const startRetryPoller = (): ReturnType<typeof setInterval> => {
+  let running = false;
   return setInterval(async () => {
+    if (running) return;
+    running = true;
     try {
-      const db = getDb();
-
-      const pendingDeliveries = await db
-        .select()
-        .from(subscriptionDeliveryTable)
-        .where(
-          and(
-            eq(subscriptionDeliveryTable.status, "pending"),
-            lte(
-              subscriptionDeliveryTable.nextRetryAt,
-              new Date().toISOString(),
-            ),
-          ),
-        )
-        .limit(50)
-        .for("update", { skipLocked: true });
-
-      for (const delivery of pendingDeliveries) {
-        try {
-          // Look up subscription for config
-          const [subscription] = await db
-            .select()
-            .from(eventSubscriptionTable)
-            .where(eq(eventSubscriptionTable.id, delivery.subscriptionId))
-            .limit(1);
-
-          if (!subscription?.enabled) {
-            // Subscription deleted or disabled, mark as failed
-            await db
-              .update(subscriptionDeliveryTable)
-              .set({
-                status: "failed",
-                error: "Subscription disabled or deleted",
-                completedAt: new Date().toISOString(),
-              })
-              .where(eq(subscriptionDeliveryTable.id, delivery.id));
-            continue;
-          }
-
-          // Re-attempt delivery with stored payload (fallback for pre-migration rows)
-          const payloadStr = delivery.payload
-            ? JSON.stringify(delivery.payload)
-            : JSON.stringify({
-                eventId: delivery.eventId,
-                eventType: delivery.eventType,
-              });
-          const hex = await signPayload(subscription.hmacSecret, payloadStr);
-
-          // Outbound guard, same as the first attempt
-          const response = await guardedFetch(
-            subscription.targetUrl,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                [subscription.signatureHeader]: hex,
-                "X-Vortex-Event-Type": delivery.eventType,
-                "X-Vortex-Delivery-Id": `retry-${delivery.id}`,
-              },
-              body: payloadStr,
-              signal: AbortSignal.timeout(10000),
-            },
-            { organizationId: subscription.organizationId },
-          );
-
-          if (response.ok) {
-            await db
-              .update(subscriptionDeliveryTable)
-              .set({
-                status: "delivered",
-                attempts: delivery.attempts + 1,
-                httpStatus: response.status,
-                completedAt: new Date().toISOString(),
-                error: null,
-                nextRetryAt: null,
-              })
-              .where(eq(subscriptionDeliveryTable.id, delivery.id));
-
-            logger.info("Subscription delivery retry succeeded", {
-              deliveryId: delivery.id,
-              subscriptionId: subscription.id,
-              attempt: delivery.attempts + 1,
-            });
-          } else {
-            throw new DeliveryError(
-              `HTTP ${response.status}: ${response.statusText}`,
-              response.status,
-            );
-          }
-        } catch (err) {
-          const nextAttempt = delivery.attempts + 1;
-          const errorMsg =
-            err instanceof Error
-              ? err.message.slice(0, 500)
-              : String(err).slice(0, 500);
-
-          // Look up max retries from subscription
-          const [sub] = await db
-            .select({
-              maxRetries: eventSubscriptionTable.maxRetries,
-              initialBackoffMs: eventSubscriptionTable.initialBackoffMs,
-              backoffMultiplier: eventSubscriptionTable.backoffMultiplier,
-            })
-            .from(eventSubscriptionTable)
-            .where(eq(eventSubscriptionTable.id, delivery.subscriptionId))
-            .limit(1);
-
-          const maxRetries = sub?.maxRetries ?? 5;
-
-          if (nextAttempt >= maxRetries) {
-            // Exhausted retries, move to DLQ
-            await db
-              .update(subscriptionDeliveryTable)
-              .set({
-                status: "dlq",
-                attempts: nextAttempt,
-                error: errorMsg,
-                completedAt: new Date().toISOString(),
-                nextRetryAt: null,
-              })
-              .where(eq(subscriptionDeliveryTable.id, delivery.id));
-
-            logger.error("Subscription delivery exhausted retries", {
-              deliveryId: delivery.id,
-              subscriptionId: delivery.subscriptionId,
-              attempts: nextAttempt,
-            });
-          } else {
-            // Schedule next retry
-            const backoff = calculateBackoff(
-              nextAttempt,
-              sub?.initialBackoffMs ?? 1000,
-              sub?.backoffMultiplier ?? 2,
-            );
-
-            await db
-              .update(subscriptionDeliveryTable)
-              .set({
-                attempts: nextAttempt,
-                error: errorMsg,
-                httpStatus:
-                  err instanceof DeliveryError ? err.httpStatus : null,
-                nextRetryAt: backoff.toISOString(),
-              })
-              .where(eq(subscriptionDeliveryTable.id, delivery.id));
-          }
-        }
-      }
+      await processDueDeliveries();
     } catch (err) {
       logger.error("Subscription retry poller error", {
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      running = false;
     }
-  }, 5000);
+  }, POLL_INTERVAL_MS);
 };
 
-/**
- * Typed error for HTTP delivery failures with status code.
- */
-class DeliveryError extends Error {
-  httpStatus: number;
-
-  constructor(message: string, httpStatus: number) {
-    super(message);
-    this.name = "DeliveryError";
-    this.httpStatus = httpStatus;
-  }
-}
-
-export { deliverToSubscriptions, startRetryPoller };
+export { deliverToSubscriptions, processDueDeliveries, startRetryPoller };

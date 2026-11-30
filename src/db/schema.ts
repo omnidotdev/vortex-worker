@@ -665,12 +665,19 @@ export const subscriptionDeliveryTable = pgTable(
     eventId: text("event_id").notNull(),
     eventType: text("event_type").notNull(),
     organizationId: text("organization_id").notNull(),
-    /** Stored delivery payload for retry attempts */
+    /** Source event snapshot; each attempt rebuilds the body from it */
+    event: jsonb("event"),
+    /** Legacy request body on rows created before `event`; never written */
     payload: jsonb("payload"),
     status: text().notNull().default("pending"),
     attempts: integer().notNull().default(0),
     httpStatus: integer("http_status"),
+    errorClass: text("error_class"),
     error: text(),
+    lastAttemptAt: timestamp("last_attempt_at", {
+      withTimezone: true,
+      mode: "string",
+    }),
     nextRetryAt: timestamp("next_retry_at", {
       withTimezone: true,
       mode: "string",
@@ -697,3 +704,39 @@ export type SubscriptionDelivery =
   typeof subscriptionDeliveryTable.$inferSelect;
 export type NewSubscriptionDelivery =
   typeof subscriptionDeliveryTable.$inferInsert;
+
+/**
+ * Subscription delivery attempt table - one row per HTTP attempt (outcome
+ * metadata only, never bodies, headers, or secrets).
+ * Mirrored from vortex-api for delivery engine writes in the worker.
+ */
+export const subscriptionDeliveryAttemptTable = pgTable(
+  "subscription_delivery_attempt",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    deliveryId: uuid("delivery_id")
+      .notNull()
+      .references(() => subscriptionDeliveryTable.id, { onDelete: "cascade" }),
+    subscriptionId: uuid("subscription_id").notNull(),
+    organizationId: text("organization_id").notNull(),
+    attempt: integer().notNull(),
+    outcome: text().notNull(),
+    httpStatus: integer("http_status"),
+    errorClass: text("error_class"),
+    error: text(),
+    durationMs: integer("duration_ms"),
+    startedAt: timestamp("started_at", {
+      withTimezone: true,
+      mode: "string",
+    }).notNull(),
+    finishedAt: timestamp("finished_at", {
+      withTimezone: true,
+      mode: "string",
+    }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+  },
+  (table) => [
+    index("subscription_delivery_attempt_delivery_idx").on(table.deliveryId),
+    index("subscription_delivery_attempt_org_idx").on(table.organizationId),
+  ],
+);
