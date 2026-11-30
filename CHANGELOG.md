@@ -1,0 +1,41 @@
+# @omnidotdev/vortex-worker
+
+## 0.1.0
+
+### Minor Changes
+
+- [#79](https://github.com/omnidotdev/vortex-worker/pull/79) [`c3a530c`](https://github.com/omnidotdev/vortex-worker/commit/c3a530c8861dc57e6fb6c971ca268651db43c34e) Thanks [@coopbri](https://github.com/coopbri)! - Sign every subscription delivery with a timestamp too: deliveries now carry `X-Vortex-Timestamp` and `X-Vortex-Signature-V2` (an HMAC over `<timestamp>.<body>`), so receivers can reject replayed deliveries. The existing body-only signature header is unchanged
+
+- [#70](https://github.com/omnidotdev/vortex-worker/pull/70) [`8ae69bf`](https://github.com/omnidotdev/vortex-worker/commit/8ae69bf9e26e1cfa7c664bb5adebccdc0a47c950) Thanks [@coopbri](https://github.com/coopbri)! - Agent and model registry steps now run through Synapse, the Omni AI gateway, by default. A step that names no provider uses the `auto` model and the Synapse key connected in your workspace integrations. Steps that name a provider such as OpenAI or Anthropic keep calling it with that provider's key, now looked up from your workspace integrations when the step does not pass one. A Synapse key is never sent to any other host, and a stored key is never sent to a custom endpoint.
+
+### Patch Changes
+
+- [#71](https://github.com/omnidotdev/vortex-worker/pull/71) [`0a133ea`](https://github.com/omnidotdev/vortex-worker/commit/0a133ea03a7832bd8549ffb46eaa6de1381d4d1a) Thanks [@coopbri](https://github.com/coopbri)! - AI Agent nodes added from the workflow editor now run instead of failing with an unknown action.
+
+- [#80](https://github.com/omnidotdev/vortex-worker/pull/80) [`e8b7cf6`](https://github.com/omnidotdev/vortex-worker/commit/e8b7cf6f2b863f755961c9937db496fb45ef28ae) Thanks [@coopbri](https://github.com/coopbri)! - Events are now only remembered as processed once their webhook deliveries and workflow runs are recorded. A routing failure is retried a few times before the event goes to the dead-letter queue, instead of the event being skipped as a duplicate for 24 hours. A retried event does not deliver a webhook or start a workflow run twice, and two worker replicas still never route the same event at the same time.
+
+- [#67](https://github.com/omnidotdev/vortex-worker/pull/67) [`6f3b037`](https://github.com/omnidotdev/vortex-worker/commit/6f3b0374036d4ddddcb6892ec1cc7c752947151a) Thanks [@coopbri](https://github.com/coopbri)! - Tightened workspace isolation for MCP servers: workflows only use their own workspace's servers, over remote transports.
+
+- [#81](https://github.com/omnidotdev/vortex-worker/pull/81) [`82eaaf1`](https://github.com/omnidotdev/vortex-worker/commit/82eaaf18deed994a65ced8fd41ea4cacdeddd046) Thanks [@coopbri](https://github.com/coopbri)! - Workflow runs start again for workspaces whose plan limits the billing service sends as numbers. The monthly run cap read every limit as text and failed on a number, so each event-started run failed to dispatch and went to the dead-letter queue (this stopped Fractal's notification emails). Limits are now read as numbers, numeric text, booleans, or `unlimited`, and anything else still falls back to the plan's default rather than unlimited.
+
+- [#76](https://github.com/omnidotdev/vortex-worker/pull/76) [`a9d8bda`](https://github.com/omnidotdev/vortex-worker/commit/a9d8bda349fd3b14c45b32ca85ab0058690fba24) Thanks [@coopbri](https://github.com/coopbri)! - Hardened outbound requests from workflows, triggers, event subscriptions, plugins, and MCP servers: targets on internal or private networks are refused, connections are pinned to the checked address, and every redirect is re-checked. Broker, database, queue, and storage connections are checked on every connect. Subworkflow and stored Rivet graph steps now only use the workspace's own workflows and graphs, Redis triggers and Valkey queue steps must name their own server, and in-memory queues are kept per workspace. The unused internal step-execution endpoint was removed.
+
+- [#68](https://github.com/omnidotdev/vortex-worker/pull/68) [`0a2a687`](https://github.com/omnidotdev/vortex-worker/commit/0a2a687aa729de701ff976632e5ee1c3837f85c0) Thanks [@coopbri](https://github.com/coopbri)! - Tightened workspace isolation for plugin data.
+
+- [#72](https://github.com/omnidotdev/vortex-worker/pull/72) [`ff3158f`](https://github.com/omnidotdev/vortex-worker/commit/ff3158f8c7de7951524622440dbd720242d43e1c) Thanks [@coopbri](https://github.com/coopbri)! - Stop writing email addresses to the logs. Email sends from the built-in email action now log only the recipient count and message id, by moving to `@omnidotdev/providers` v0.2.0. The same upgrade forwards cc, bcc, and reply-to to Herald, keeps the sender display name, and retries a send once or twice when Herald is briefly unavailable.
+
+- [#75](https://github.com/omnidotdev/vortex-worker/pull/75) [`8b72438`](https://github.com/omnidotdev/vortex-worker/commit/8b72438d18ada2662cfd0e01264bb617885aa5f0) Thanks [@coopbri](https://github.com/coopbri)! - Enforce the workspace's monthly run cap on every run the worker starts
+  
+  Every trigger runner (Kafka, MQTT, SSE, WebSocket, Redis, NATS, AMQP, SQS, gRPC, CDC, S3, polling, GraphQL subscription), the schedule flusher, the event router (single and batched dispatch), and subworkflow starts now admit each run through one shared check before inserting it. The check counts the run in vortex-api's durable `usage_counter` against the workspace's `max_executions_per_month` entitlement, resolved with the same never-unlimited semantics as vortex-api (no billing account is the free tier, an Aether outage keeps the last plan seen). Previously these paths started runs with no cap at all.
+  
+  At the cap the run is skipped and the refusal is made visible: a terminal `cancelled` run carrying a "Run limit reached" message is written to the workflow's run history (at most once per workflow per hour), the refusal is logged, and it is reported to Aether as `rejected_executions`. A subworkflow refused at the cap fails its step with the same message. Self-hosted deployments without `BILLING_API_URL` stay uncapped.
+  
+  The counter table ships with vortex-api; until that migration has run, the worker enforces the cap from this month's run history instead, so deploy order does not matter.
+
+- [#78](https://github.com/omnidotdev/vortex-worker/pull/78) [`893708e`](https://github.com/omnidotdev/vortex-worker/commit/893708e3b8826d22f4ec981b3f87417181604eac) Thanks [@coopbri](https://github.com/coopbri)! - Event schema validation now compiles the registered JSON Schema draft 2020-12 schemas (previously they failed to compile), picks the dialect from each schema's `$schema`, and recompiles a schema when it changes instead of serving a stale copy until restart.
+
+- [#77](https://github.com/omnidotdev/vortex-worker/pull/77) [`fe10e82`](https://github.com/omnidotdev/vortex-worker/commit/fe10e820b2d5cb3092606d29358e3c840dd54b11) Thanks [@coopbri](https://github.com/coopbri)! - Webhook subscriptions that use a payload transform now record their deliveries, so failed deliveries are retried with backoff and dead-lettered instead of being silently dropped. Each attempt carries stable `X-Vortex-Event-Id` and `X-Vortex-Delivery-Id` headers for receiver dedupe.
+
+- [#82](https://github.com/omnidotdev/vortex-worker/pull/82) [`46e3d2d`](https://github.com/omnidotdev/vortex-worker/commit/46e3d2d3da452daf2b3338024abb70ac1506267f) Thanks [@coopbri](https://github.com/coopbri)! - The worker now warns at boot when `VORTEX_API_KEY` is not set, since without it the Fractal email workflow cannot check recipients against the Vortex email suppression list (it then sends with Herald's suppressions only). The key must equal vortex-api's `EMAIL_SUPPRESSION_LOOKUP_KEY` and authorizes that lookup and nothing else.
+
+- [#66](https://github.com/omnidotdev/vortex-worker/pull/66) [`f055ad3`](https://github.com/omnidotdev/vortex-worker/commit/f055ad37dc1da2b3ae9b07d392eb8d5fefa8892d) Thanks [@coopbri](https://github.com/coopbri)! - Tightened what workflow templates can access, so templates can no longer read server settings.
