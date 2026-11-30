@@ -199,6 +199,7 @@ describe("schema dialects", () => {
         organizationId: { type: "string" },
         banner: { type: ["string", "null"] },
         organizationType: { type: "string", enum: ["personal", "team"] },
+        deletedAt: { type: "string", format: "date-time" },
       },
       required: ["organizationId"],
       additionalProperties: false,
@@ -215,6 +216,18 @@ describe("schema dialects", () => {
     expect(
       validateEventData(
         { organizationId: "o1", organizationType: "other" },
+        DRAFT_2020,
+      ).valid,
+    ).toBe(false);
+    expect(
+      validateEventData(
+        { organizationId: "o1", deletedAt: "2026-11-30T00:00:00.000Z" },
+        DRAFT_2020,
+      ).valid,
+    ).toBe(true);
+    expect(
+      validateEventData(
+        { organizationId: "o1", deletedAt: "yesterday" },
         DRAFT_2020,
       ).valid,
     ).toBe(false);

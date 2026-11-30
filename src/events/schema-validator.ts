@@ -8,13 +8,16 @@
  */
 import Ajv from "ajv";
 import Ajv2020 from "ajv/dist/2020";
+import addFormats from "ajv-formats";
 
 import logger from "lib/logger";
 
 const DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema";
 
-const ajvDraft07 = new Ajv({ allErrors: true });
-const ajv2020 = new Ajv2020({ allErrors: true });
+// Registered schemas use standard formats (`date-time`, ...); Ajv's strict
+// mode refuses to compile a schema whose format it does not know
+const ajvDraft07 = addFormats(new Ajv({ allErrors: true }));
+const ajv2020 = addFormats(new Ajv2020({ allErrors: true }));
 
 export type Enforcement = "strict" | "warn" | "none";
 
