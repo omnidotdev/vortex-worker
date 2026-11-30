@@ -692,6 +692,11 @@ export const subscriptionDeliveryTable = pgTable(
   },
   (table) => [
     index("subscription_delivery_sub_idx").on(table.subscriptionId),
+    // Backs the router's "already recorded for this event" check
+    index("subscription_delivery_sub_event_idx").on(
+      table.subscriptionId,
+      table.eventId,
+    ),
     index("subscription_delivery_status_retry_idx").on(
       table.status,
       table.nextRetryAt,

@@ -129,6 +129,10 @@ type TimedAttemptResult = AttemptResult & {
 
 /** Persistence the engine needs, injectable for tests */
 export type DeliveryStore = {
+  /**
+   * Record a delivery unless one already exists for this subscription and
+   * event (a retried event). Returns `null` when it already exists
+   */
   createDelivery: (values: {
     subscriptionId: string;
     eventId: string;
@@ -136,7 +140,7 @@ export type DeliveryStore = {
     organizationId: string;
     event: DeliveryEventSnapshot;
     nextRetryAt: string;
-  }) => Promise<{ id: string }>;
+  }) => Promise<{ id: string } | null>;
   recordAttempt: (values: {
     deliveryId: string;
     subscriptionId: string;
@@ -695,7 +699,22 @@ const runAttempt = async (
 /** Drizzle-backed store */
 const createDbStore = (): DeliveryStore => ({
   createDelivery: async (values) => {
-    const [row] = await getDb()
+    const db = getDb();
+    // The router holds the event's dedup claim while recording, so no other
+    // worker records the same event concurrently
+    const [existing] = await db
+      .select({ id: subscriptionDeliveryTable.id })
+      .from(subscriptionDeliveryTable)
+      .where(
+        and(
+          eq(subscriptionDeliveryTable.subscriptionId, values.subscriptionId),
+          eq(subscriptionDeliveryTable.eventId, values.eventId),
+        ),
+      )
+      .limit(1);
+    if (existing) return null;
+
+    const [row] = await db
       .insert(subscriptionDeliveryTable)
       .values({ ...values, status: "queued", attempts: 0 })
       .returning({ id: subscriptionDeliveryTable.id });
@@ -800,8 +819,9 @@ export class DeliveryRecordError extends Error {
  *
  * Throws {@link DeliveryRecordError} when any row cannot be recorded, so the
  * caller fails the event and it is retried as a whole instead of being sent
- * untracked. Rows that were recorded are still attempted, so a retry can
- * deliver those subscriptions twice; receivers dedupe on `X-Vortex-Event-Id`
+ * untracked. Rows that were recorded are still attempted, and a retry skips
+ * subscriptions that already have a row for the event, so each subscription
+ * gets one delivery per event
  */
 const queueSubscriptionDeliveries = async (
   event: OmniEvent,
@@ -841,6 +861,16 @@ const queueSubscriptionDeliveries = async (
         eventId: event.id,
         eventType: event.type,
         error: errorSummary(result.reason),
+      });
+      return;
+    }
+
+    // Already recorded by an earlier run of this event; that row is retried
+    // by the poller, so it is neither recorded nor attempted again
+    if (!result.value) {
+      logger.debug("Subscription delivery already recorded", {
+        subscriptionId: subscription.id,
+        eventId: event.id,
       });
       return;
     }

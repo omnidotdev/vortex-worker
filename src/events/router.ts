@@ -284,6 +284,7 @@ export type RouterDeps = {
   hatchet: ReturnType<typeof getHatchet>;
   cache: DedupCache | null;
   queueDeliveries: typeof queueSubscriptionDeliveries;
+  admitRuns: typeof admitRuns;
   routeTimeoutMs: number;
 };
 
@@ -292,6 +293,7 @@ const defaultRouterDeps = (): RouterDeps => ({
   hatchet: getHatchet(),
   cache: cacheClient,
   queueDeliveries: queueSubscriptionDeliveries,
+  admitRuns,
   routeTimeoutMs: ROUTE_TIMEOUT_MS,
 });
 
@@ -312,10 +314,7 @@ async function routeEvent(
 
   try {
     await context.with(trace.setSpan(parentCtx, routerSpan), async () => {
-      const { db, hatchet } = deps;
-
-      // Bridge plan mutation events to tier:sync (best-effort, never blocks routing)
-      bridgeTierSyncEvent(event, hatchet);
+      const { db } = deps;
 
       // Log this event for audit and replay (best-effort, never blocks routing)
       db.insert(eventLogTable)
@@ -381,7 +380,8 @@ async function routeEvent(
       // `correlationId` (which is shared across related events). The claim is
       // only marked done once deliveries and workflow runs are recorded; on any
       // failure it is released and the error rethrown, so the consumer
-      // dead-letters the event and a replay is not answered as a duplicate
+      // retries the event (then dead-letters it) instead of it being answered
+      // as a duplicate
       const dedupKey = event.idempotencyKey ?? event.id;
       const claim = await claimEvent(
         deps.cache,
@@ -401,12 +401,10 @@ async function routeEvent(
         return;
       }
 
-      await runClaimed(
-        claim,
-        () => dispatchEvent(deps, event, matchingRules),
-        deps.routeTimeoutMs,
-        `route:${event.type}`,
-      );
+      await runClaimed(claim, () => dispatchEvent(deps, event, matchingRules), {
+        timeoutMs: deps.routeTimeoutMs,
+        label: `route:${event.type}`,
+      });
     });
 
     endSpan(routerSpan);
@@ -419,7 +417,14 @@ async function routeEvent(
 /**
  * Record subscription deliveries and dispatch workflow runs for a claimed
  * event. Throws when the event's work could not be recorded, so the caller
- * releases the claim and the event is retried
+ * releases the claim and the event is retried.
+ *
+ * Safe to rerun for the same event: a subscription that already has a
+ * delivery row for it is not recorded again, and a rule that already started
+ * a workflow run for it is not dispatched again. Batched rules are the
+ * exception: the event is only buffered in memory here, so it counts as
+ * routed before its batch run exists and is lost if the worker stops before
+ * the batch flushes
  */
 async function dispatchEvent(
   deps: RouterDeps,
@@ -427,6 +432,11 @@ async function dispatchEvent(
   matchingRules: (typeof eventRoutingRuleTable.$inferSelect)[],
 ): Promise<void> {
   const { db, hatchet } = deps;
+
+  // Bridge plan mutation events to tier:sync (best-effort, never blocks
+  // routing). Runs under the claim so each event is bridged once, not once
+  // per replica
+  bridgeTierSyncEvent(event, hatchet);
 
   // Record deliveries for matching webhook subscriptions. This is
   // independent of workflow routing, so it must run for every event,
@@ -646,7 +656,9 @@ async function dispatchEvent(
 
     if (!workflow) continue;
 
-    // Route through batch accumulator when rule has batch config
+    // Route through batch accumulator when rule has batch config. Exempt from
+    // the durable-routing guarantee: the buffered event is marked processed
+    // once added, and a flush failure dead-letters the batch's events
     if (rule.batch) {
       const parsed = BatchConfigSchema.safeParse(rule.batch);
 
@@ -766,11 +778,31 @@ async function dispatchEvent(
       }
     }
 
+    // One run per (workflow, rule, event): a retried event finds the run it
+    // already started instead of starting another. Replays publish new event
+    // ids, so they still start fresh runs
+    const engineWorkflowId = `event-${workflow.id}-${rule.id}-${event.id}`;
+
     try {
+      let pending = await db.query.workflowRunTable.findFirst({
+        where: eq(workflowRunTable.engineWorkflowId, engineWorkflowId),
+      });
+
+      if (pending && pending.status !== "pending") {
+        logger.info("Event already routed to workflow, skipping", {
+          eventId: event.id,
+          workflowId: workflow.id,
+          runId: pending.id,
+        });
+        continue;
+      }
+
       // Enforce the monthly run cap before starting the run (outside the
-      // retry so a retried dispatch is not counted twice)
+      // retry so a retried dispatch is not counted twice). A pending run was
+      // already admitted; only its dispatch is retried
       if (
-        !(await admitRuns({
+        !pending &&
+        !(await deps.admitRuns({
           organizationId: workflow.organizationId,
           workflowId: workflow.id,
           trigger: "event",
@@ -780,36 +812,38 @@ async function dispatchEvent(
       }
 
       const run = await withRetry(async () => {
-        const engineWorkflowId = `event-${workflow.id}-${Date.now()}`;
-        const engineRunId = `run-${crypto.randomUUID()}`;
-
-        const [inserted] = await db
-          .insert(workflowRunTable)
-          .values({
-            workflowId: workflow.id,
-            engineWorkflowId,
-            engineRunId,
-            status: "pending",
-            input: {
-              event: {
-                id: event.id,
-                type: event.type,
-                subject: event.subject,
-                source: event.source,
-                data: transformedData,
-                correlationId: event.correlationId,
-                timestamp: event.timestamp,
+        if (!pending) {
+          const [inserted] = await db
+            .insert(workflowRunTable)
+            .values({
+              workflowId: workflow.id,
+              engineWorkflowId,
+              engineRunId: `run-${crypto.randomUUID()}`,
+              status: "pending",
+              input: {
+                event: {
+                  id: event.id,
+                  type: event.type,
+                  subject: event.subject,
+                  source: event.source,
+                  data: transformedData,
+                  correlationId: event.correlationId,
+                  timestamp: event.timestamp,
+                },
               },
-            },
-          })
-          .returning();
+            })
+            .returning();
+          pending = inserted;
+        }
+        if (!pending) throw new Error("Workflow run insert returned no row");
+        const runRow = pending;
 
         // Inject trace context so downstream workflow execution continues the trace
         const traceCtx = injectTraceContext();
 
         await pushExecute(hatchet, {
           workflowId: engineWorkflowId,
-          runId: inserted.id,
+          runId: runRow.id,
           organizationId: event.organizationId,
           traceContext: traceCtx,
           triggerData: {
@@ -830,9 +864,9 @@ async function dispatchEvent(
         await db
           .update(workflowRunTable)
           .set({ status: "running" })
-          .where(eq(workflowRunTable.id, inserted.id));
+          .where(eq(workflowRunTable.id, runRow.id));
 
-        return inserted;
+        return runRow;
       });
 
       logger.info("Routed event to workflow", {

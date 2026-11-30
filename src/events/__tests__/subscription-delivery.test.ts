@@ -91,6 +91,13 @@ const makeHarness = (responses: Array<number | Error>) => {
 
   const store: DeliveryStore = {
     createDelivery: async (values) => {
+      // Same "already recorded for this event" rule as the database store
+      const exists = [...deliveries.values()].some(
+        (d) =>
+          d.subscriptionId === values.subscriptionId &&
+          d.eventId === values.eventId,
+      );
+      if (exists) return null;
       const id = `delivery-${++nextId}`;
       deliveries.set(id, {
         id,
@@ -420,6 +427,38 @@ describe("queueSubscriptionDeliveries", () => {
     release();
     await attempts;
     expect(row).toMatchObject({ status: "delivered", attempts: 1 });
+  });
+
+  it("a retried event skips subscriptions it already recorded", async () => {
+    const h = makeHarness([200, 200]);
+    const a = makeSubscription({ id: "a", name: "a" });
+    const b = makeSubscription({ id: "b", name: "b" });
+    const create = h.deps.store.createDelivery;
+    let failB = true;
+    h.deps.store.createDelivery = async (values) => {
+      if (values.subscriptionId === "b" && failB) throw new Error("db down");
+      return create(values);
+    };
+
+    const err = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [a, b],
+      h.deps,
+    ).catch((e: unknown) => e);
+    await (err as DeliveryRecordError).attempts;
+
+    failB = false;
+    const { attempts } = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [a, b],
+      h.deps,
+    );
+    await attempts;
+
+    expect(
+      [...h.deliveries.values()].map((d) => d.subscriptionId).sort(),
+    ).toEqual(["a", "b"]);
+    expect(h.requests).toHaveLength(2);
   });
 
   it("records nothing and resolves for no subscriptions", async () => {

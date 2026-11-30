@@ -116,19 +116,36 @@ describe("claimEvent", () => {
 });
 
 describe("runClaimed", () => {
-  it("marks the event done once the work succeeds", async () => {
-    const redis = makeFakeRedis();
+  const OPTS = { timeoutMs: 1_000, label: "route:test" };
+
+  const claimFor = async (redis: ReturnType<typeof makeFakeRedis>) => {
     const claim = await claimEvent(redis.cache, "org1", "idem-1");
     if (!claim) throw new Error("expected a claim");
+    return claim;
+  };
 
-    expect(await runClaimed(claim, async () => 42, 1_000, "test")).toBe(42);
+  /** A promise the test settles by hand */
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (err: Error) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  it("marks the event done once the work succeeds", async () => {
+    const redis = makeFakeRedis();
+    const claim = await claimFor(redis);
+
+    expect(await runClaimed(claim, async () => 42, OPTS)).toBe(42);
     expect(redis.get(KEY)).toBe("done");
   });
 
-  it("releases the claim and rethrows when the work fails", async () => {
+  it("releases the claim before rethrowing when the work fails", async () => {
     const redis = makeFakeRedis();
-    const claim = await claimEvent(redis.cache, "org1", "idem-1");
-    if (!claim) throw new Error("expected a claim");
+    const claim = await claimFor(redis);
 
     await expect(
       runClaimed(
@@ -136,31 +153,85 @@ describe("runClaimed", () => {
         async () => {
           throw new Error("lookup failed");
         },
-        1_000,
-        "test",
+        OPTS,
       ),
     ).rejects.toThrow("lookup failed");
     expect(redis.get(KEY)).toBeNull();
   });
 
-  it("releases the claim when the work times out, and a late finish cannot mark it done", async () => {
+  it("a timeout keeps the claim while the work runs, then marks it done on a late success", async () => {
     const redis = makeFakeRedis();
-    const claim = await claimEvent(redis.cache, "org1", "idem-1");
-    if (!claim) throw new Error("expected a claim");
+    const claim = await claimFor(redis);
+    const work = deferred<void>();
 
-    let finish!: () => void;
-    const hung = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
+    await expect(
+      runClaimed(claim, () => work.promise, { ...OPTS, timeoutMs: 10 }),
+    ).rejects.toThrow("timed out after 10ms");
 
-    await expect(runClaimed(claim, () => hung, 10, "test")).rejects.toThrow(
-      "timed out after 10ms",
-    );
-    expect(redis.get(KEY)).toBeNull();
+    // Still claimed, so a retry or the other replica cannot route it again
+    expect(redis.get(KEY)).toStartWith("processing:");
+    expect(await claimEvent(redis.cache, "org1", "idem-1")).toBeNull();
 
-    finish();
+    work.resolve();
+    await Bun.sleep(0);
+    expect(redis.get(KEY)).toBe("done");
+  });
+
+  it("a timeout keeps the claim, then releases it on a late failure", async () => {
+    const redis = makeFakeRedis();
+    const claim = await claimFor(redis);
+    const work = deferred<void>();
+
+    await expect(
+      runClaimed(claim, () => work.promise, { ...OPTS, timeoutMs: 10 }),
+    ).rejects.toThrow("timed out after 10ms");
+    expect(redis.get(KEY)).toStartWith("processing:");
+
+    work.reject(new Error("db down"));
     await Bun.sleep(0);
     expect(redis.get(KEY)).toBeNull();
     expect(await claimEvent(redis.cache, "org1", "idem-1")).not.toBeNull();
+  });
+
+  it("refreshes the claim while the work runs, so a long run is not reclaimed", async () => {
+    const redis = makeFakeRedis();
+    const claim = await claimFor(redis);
+    const work = deferred<void>();
+
+    const run = runClaimed(claim, () => work.promise, {
+      ...OPTS,
+      timeoutMs: 5_000,
+      refreshMs: 5,
+    });
+    // Two thirds of a TTL, a refresh, then past the original expiry
+    redis.advance((CLAIM_TTL_SECONDS * 1000 * 2) / 3);
+    await Bun.sleep(30);
+    expect(redis.refreshes()).toBeGreaterThan(0);
+    redis.advance((CLAIM_TTL_SECONDS * 1000 * 2) / 3);
+    expect(await claimEvent(redis.cache, "org1", "idem-1")).toBeNull();
+
+    work.resolve();
+    await run;
+    const refreshes = redis.refreshes();
+    await Bun.sleep(20);
+    expect(redis.refreshes()).toBe(refreshes);
+  });
+
+  it("stops refreshing a run held past the maximum hold, so the claim lapses", async () => {
+    const redis = makeFakeRedis();
+    const claim = await claimFor(redis);
+    const work = deferred<void>();
+
+    const run = runClaimed(claim, () => work.promise, {
+      ...OPTS,
+      timeoutMs: 5_000,
+      refreshMs: 5,
+      maxHoldMs: 0,
+    });
+    await Bun.sleep(30);
+    expect(redis.refreshes()).toBe(0);
+
+    work.resolve();
+    await run;
   });
 });

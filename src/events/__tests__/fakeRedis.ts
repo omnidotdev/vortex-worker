@@ -2,8 +2,9 @@
  * In-memory Redis double for dedup tests.
  *
  * Implements just what the dedup claim uses: `SET key value EX ttl NX` and
- * the two compare-and-swap scripts run through `EVAL` (told apart by whether
- * the script deletes). Keys expire against an injectable clock
+ * the compare-and-swap scripts run through `EVAL` (refresh, complete,
+ * release; told apart by the command each script runs). Keys expire against
+ * an injectable clock
  */
 
 import type { DedupCache } from "../dedup";
@@ -15,6 +16,7 @@ export const makeFakeRedis = () => {
   const setCalls: { key: string; value: string; ttl: number }[] = [];
   let now = 0;
   let failNext: Error | null = null;
+  let refreshes = 0;
 
   const read = (key: string): string | null => {
     const entry = entries.get(key);
@@ -56,8 +58,18 @@ export const makeFakeRedis = () => {
       value?: string,
       ttl?: number,
     ) => {
-      if (read(key) !== token) return script.includes('"DEL"') ? 0 : null;
-      if (script.includes('"DEL"')) {
+      const isDelete = script.includes('"DEL"');
+      const isRefresh = script.includes('"EXPIRE"');
+      if (read(key) !== token) return isDelete || isRefresh ? 0 : null;
+      if (isRefresh) {
+        refreshes += 1;
+        entries.set(key, {
+          value: token,
+          expiresAt: now + Number(value) * 1000,
+        });
+        return 1;
+      }
+      if (isDelete) {
         entries.delete(key);
         return 1;
       }
@@ -70,6 +82,7 @@ export const makeFakeRedis = () => {
     cache,
     setCalls,
     get: read,
+    refreshes: () => refreshes,
     keys: () => [...entries.keys()].filter((key) => read(key) !== null),
     advance: (ms: number) => {
       now += ms;
