@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import {
   subscriptionDeliveryAttemptTable,
@@ -93,7 +93,7 @@ const makeHarness = (responses: Array<number | Error>) => {
       deliveries.set(id, {
         id,
         ...values,
-        status: "pending",
+        status: "queued",
         attempts: 0,
         payload: null,
       });
@@ -102,15 +102,23 @@ const makeHarness = (responses: Array<number | Error>) => {
     recordAttempt: async (values) => {
       attempts.push(values);
     },
-    updateDelivery: async (id, patch) => {
+    updateDelivery: async (id, expectedAttempts, patch) => {
       const row = deliveries.get(id);
       if (!row) throw new Error(`no delivery ${id}`);
+      // Same guard as the database store
+      if (
+        !["queued", "pending"].includes(String(row.status)) ||
+        row.attempts !== expectedAttempts
+      ) {
+        return false;
+      }
       Object.assign(row, patch);
+      return true;
     },
     claimDue: async (now, leaseUntil) => {
       const due = [...deliveries.values()].filter(
         (d) =>
-          d.status === "pending" &&
+          ["queued", "pending"].includes(String(d.status)) &&
           typeof d.nextRetryAt === "string" &&
           new Date(d.nextRetryAt).getTime() <= now.getTime(),
       );
@@ -276,7 +284,7 @@ describe("deliverToSubscriptions", () => {
 
     const [row] = [...h.deliveries.values()];
     expect(row).toMatchObject({
-      status: "pending",
+      status: "queued",
       attempts: 1,
       errorClass: "http_5xx",
     });
@@ -288,7 +296,7 @@ describe("deliverToSubscriptions", () => {
 
     h.advance(1_000);
     await processDueDeliveries(h.deps);
-    expect(row).toMatchObject({ status: "pending", attempts: 2 });
+    expect(row).toMatchObject({ status: "queued", attempts: 2 });
     expect(row?.nextRetryAt).toBe("2026-11-30T00:00:03.000Z");
 
     h.advance(2_000);
@@ -386,7 +394,7 @@ describe("processDueDeliveries", () => {
         makeEvent({ id: "9bae786a-7453-4c76-bfc1-25f3c3a8c7c5" }),
       ),
       payload: null,
-      status: "pending",
+      status: "queued",
       attempts: 0,
       nextRetryAt: "2026-11-30T00:00:00.000Z",
     });
@@ -427,6 +435,88 @@ describe("processDueDeliveries", () => {
       status: "delivered",
       attempts: 2,
     });
+  });
+});
+
+describe("failure handling", () => {
+  it("retries a target whose hostname did not resolve", async () => {
+    const h = makeHarness([
+      new OutboundRequestBlockedError("no answer", "unresolvable"),
+    ]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({
+      status: "queued",
+      attempts: 1,
+      errorClass: "network",
+    });
+  });
+
+  it("treats a redirect as a failed attempt and never follows it", async () => {
+    const h = makeHarness([302]);
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    expect(h.requests).toHaveLength(1);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "queued", errorClass: "http_other" });
+  });
+
+  it("asks the transport not to follow redirects", async () => {
+    let seen: RequestInit | undefined;
+    const h = makeHarness([200]);
+    h.deps.send = (async (_url: string | URL, init: RequestInit = {}) => {
+      seen = init;
+      return new Response("", { status: 200 });
+    }) as DeliveryDeps["send"];
+    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    expect(seen?.redirect).toBe("manual");
+  });
+
+  it("a stale writer cannot overwrite a settled delivery", async () => {
+    const h = makeHarness([200]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row?.status).toBe("delivered");
+
+    const written = await h.deps.store.updateDelivery(String(row?.id), 0, {
+      status: "queued",
+    });
+    expect(written).toBe(false);
+    expect(row?.status).toBe("delivered");
+  });
+
+  it("never logs the message of a failed store write", async () => {
+    const h = makeHarness([200]);
+    const secretish = "params: user@example.com";
+    h.deps.store.createDelivery = async () => {
+      throw Object.assign(new Error(`Failed query: insert ${secretish}`), {
+        name: "DrizzleQueryError",
+      });
+    };
+    const lines: string[] = [];
+    const error = spyOn(console, "error").mockImplementation((line) => {
+      lines.push(String(line));
+    });
+    try {
+      process.env.LOG_LEVEL = "debug";
+      await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    } finally {
+      error.mockRestore();
+    }
+    expect(lines.join("\n")).not.toContain("user@example.com");
+  });
+
+  it("abandons a delivery whose subscription moved to another organization", async () => {
+    const h = makeHarness([503]);
+    const sub = makeSubscription();
+    h.subscriptions.set(sub.id, { ...sub, organizationId: "other-org" });
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    h.advance(60_000);
+    await processDueDeliveries(h.deps);
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "failed", errorClass: "unavailable" });
+    expect(h.requests).toHaveLength(1);
   });
 });
 

@@ -736,7 +736,10 @@ export const subscriptionDeliveryAttemptTable = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   },
   (table) => [
-    index("subscription_delivery_attempt_delivery_idx").on(table.deliveryId),
+    uniqueIndex("subscription_delivery_attempt_delivery_attempt_idx").on(
+      table.deliveryId,
+      table.attempt,
+    ),
     index("subscription_delivery_attempt_org_idx").on(table.organizationId),
   ],
 );

@@ -4,7 +4,7 @@
  * Delivers events to webhook subscribers via HMAC-signed HTTP POSTs.
  *
  * Every delivery is a `subscription_delivery` row created before the first
- * attempt, and every HTTP attempt is a `subscription_delivery_attempt` row
+ * attempt (status `queued` until it settles), and every HTTP attempt is a `subscription_delivery_attempt` row
  * (outcome, HTTP status, attempt number, timings, error class; never the
  * request body, headers, or secret). A failed attempt is retried with capped,
  * jittered exponential backoff up to a bounded number of attempts, then the
@@ -48,9 +48,17 @@ const MAX_BACKOFF_MS = 60 * 60 * 1000;
 const CLAIM_LEASE_MS = 2 * 60 * 1000;
 /** Retry poller cadence and batch size */
 const POLL_INTERVAL_MS = 5_000;
-const POLL_BATCH_SIZE = 50;
+const POLL_BATCH_SIZE = 20;
 /** Longest stored error message */
 const MAX_ERROR_LENGTH = 300;
+
+/**
+ * Status of a delivery awaiting an attempt. New rows use `queued`, which the
+ * previous worker release never polls (it resent rows without a stored body
+ * as a stub), so mixed-version rollouts cannot mis-send them. `pending` is the
+ * legacy status, still claimed so old retries finish
+ */
+const QUEUED_STATUSES = ["queued", "pending"] as const;
 
 /**
  * Why an attempt failed. `payload` and `blocked` are permanent (retrying
@@ -140,10 +148,16 @@ export type DeliveryStore = {
     startedAt: string;
     finishedAt: string;
   }) => Promise<void>;
+  /**
+   * Update a delivery still awaiting the attempt this worker claimed (status
+   * queued/pending and `attempts` unchanged). Returns false when another
+   * writer got there first, so a stale worker never overwrites the outcome
+   */
   updateDelivery: (
     id: string,
+    expectedAttempts: number,
     patch: {
-      status?: "pending" | "delivered" | "dlq" | "failed";
+      status?: "queued" | "delivered" | "dlq" | "failed";
       attempts?: number;
       httpStatus?: number | null;
       errorClass?: DeliveryErrorClass | null;
@@ -152,8 +166,8 @@ export type DeliveryStore = {
       nextRetryAt?: string | null;
       completedAt?: string | null;
     },
-  ) => Promise<void>;
-  /** Atomically claim due pending deliveries, leasing them until `leaseUntil` */
+  ) => Promise<boolean>;
+  /** Atomically claim due queued deliveries, leasing them until `leaseUntil` */
   claimDue: (
     now: Date,
     leaseUntil: Date,
@@ -188,6 +202,19 @@ class DeliveryPayloadError extends Error {
     this.name = "DeliveryPayloadError";
   }
 }
+
+/**
+ * Summarize an error for logs without its message. ORM errors embed the
+ * failed query's parameters (event data) in the message, and fetch errors can
+ * echo the target URL, so only the error name and code are logged
+ */
+const errorSummary = (err: unknown): string => {
+  if (!(err instanceof Error)) return typeof err;
+  const code =
+    (err as { code?: unknown }).code ??
+    (err.cause as { code?: unknown } | undefined)?.code;
+  return code ? `${err.name}: ${String(code)}` : err.name;
+};
 
 /**
  * Sign a payload string with HMAC-SHA256.
@@ -271,6 +298,17 @@ export const classifyError = (
   if (err instanceof DeliveryPayloadError) {
     return { errorClass: "payload", httpStatus: null, error: err.message };
   }
+  if (
+    err instanceof OutboundRequestBlockedError &&
+    err.reason === "unresolvable"
+  ) {
+    // A DNS answer can be missing transiently, so this one is retried
+    return {
+      errorClass: "network",
+      httpStatus: null,
+      error: "Target hostname did not resolve",
+    };
+  }
   if (err instanceof OutboundRequestBlockedError) {
     return {
       errorClass: "blocked",
@@ -286,14 +324,10 @@ export const classifyError = (
       error: `Timed out after ${ATTEMPT_TIMEOUT_MS}ms`,
     };
   }
-  const code =
-    err && typeof err === "object" && "code" in err
-      ? String((err as { code: unknown }).code)
-      : undefined;
   return {
     errorClass: "network",
     httpStatus: null,
-    error: (code ? `${name}: ${code}` : name).slice(0, MAX_ERROR_LENGTH),
+    error: errorSummary(err).slice(0, MAX_ERROR_LENGTH),
   };
 };
 
@@ -430,6 +464,9 @@ const attemptDelivery = async (
           "X-Vortex-Delivery-Attempt": String(attempt),
         },
         body,
+        // Never follow: a 301/302 would replay the POST as a bodyless GET and
+        // a 2xx on it would read as delivered. A 3xx is a failed attempt
+        redirect: "manual",
         signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
       },
       { organizationId: subscription.organizationId },
@@ -468,6 +505,8 @@ const surfaceFinalFailure = (details: {
   logger.error("Subscription delivery dead-lettered", details);
   Sentry.captureMessage("Subscription delivery dead-lettered", {
     level: "error",
+    // One issue per subscription, so a recurring receiver failure alerts
+    fingerprint: ["subscription-delivery-dlq", details.subscriptionId],
     tags: {
       subscriptionId: details.subscriptionId,
       eventType: details.eventType,
@@ -486,14 +525,17 @@ const surfaceFinalFailure = (details: {
 const recordSafely = async (
   what: string,
   context: Record<string, unknown>,
-  write: () => Promise<void>,
+  write: () => Promise<unknown>,
 ): Promise<void> => {
   try {
-    await write();
+    const written = await write();
+    if (written === false) {
+      logger.warn(`Skipped stale subscription ${what} update`, context);
+    }
   } catch (err) {
     logger.error(`Failed to record subscription ${what}`, {
       ...context,
-      error: err instanceof Error ? err.message : String(err),
+      error: errorSummary(err),
     });
   }
 };
@@ -542,7 +584,7 @@ const runAttempt = async (
 
   if (result.outcome === "succeeded") {
     await recordSafely("delivery", context, () =>
-      deps.store.updateDelivery(delivery.id, {
+      deps.store.updateDelivery(delivery.id, delivery.attempts, {
         status: "delivered",
         attempts: attempt,
         httpStatus: result.httpStatus,
@@ -566,7 +608,7 @@ const runAttempt = async (
 
   if (final) {
     await recordSafely("delivery", context, () =>
-      deps.store.updateDelivery(delivery.id, {
+      deps.store.updateDelivery(delivery.id, delivery.attempts, {
         status: "dlq",
         attempts: attempt,
         httpStatus: result.httpStatus,
@@ -594,8 +636,8 @@ const runAttempt = async (
   const delayMs = backoffDelayMs(attempt, subscription, deps.random);
   const nextRetryAt = new Date(deps.now().getTime() + delayMs).toISOString();
   await recordSafely("delivery", context, () =>
-    deps.store.updateDelivery(delivery.id, {
-      status: "pending",
+    deps.store.updateDelivery(delivery.id, delivery.attempts, {
+      status: "queued",
       attempts: attempt,
       httpStatus: result.httpStatus,
       errorClass: result.errorClass,
@@ -642,7 +684,7 @@ const deliverToSubscription = async (
       subscriptionId: subscription.id,
       eventId: event.id,
       eventType: event.type,
-      error: err instanceof Error ? err.message : String(err),
+      error: errorSummary(err),
     });
     const result = await attemptDelivery(
       deps,
@@ -689,7 +731,7 @@ const createDbStore = (): DeliveryStore => ({
   createDelivery: async (values) => {
     const [row] = await getDb()
       .insert(subscriptionDeliveryTable)
-      .values({ ...values, status: "pending", attempts: 0 })
+      .values({ ...values, status: "queued", attempts: 0 })
       .returning({ id: subscriptionDeliveryTable.id });
     if (!row) throw new Error("Delivery insert returned no row");
     return row;
@@ -697,11 +739,19 @@ const createDbStore = (): DeliveryStore => ({
   recordAttempt: async (values) => {
     await getDb().insert(subscriptionDeliveryAttemptTable).values(values);
   },
-  updateDelivery: async (id, patch) => {
-    await getDb()
+  updateDelivery: async (id, expectedAttempts, patch) => {
+    const updated = await getDb()
       .update(subscriptionDeliveryTable)
       .set(patch)
-      .where(eq(subscriptionDeliveryTable.id, id));
+      .where(
+        and(
+          eq(subscriptionDeliveryTable.id, id),
+          inArray(subscriptionDeliveryTable.status, [...QUEUED_STATUSES]),
+          eq(subscriptionDeliveryTable.attempts, expectedAttempts),
+        ),
+      )
+      .returning({ id: subscriptionDeliveryTable.id });
+    return updated.length > 0;
   },
   claimDue: async (now, leaseUntil, limit) => {
     const db = getDb();
@@ -713,7 +763,7 @@ const createDbStore = (): DeliveryStore => ({
       .from(subscriptionDeliveryTable)
       .where(
         and(
-          eq(subscriptionDeliveryTable.status, "pending"),
+          inArray(subscriptionDeliveryTable.status, [...QUEUED_STATUSES]),
           lte(subscriptionDeliveryTable.nextRetryAt, now.toISOString()),
         ),
       )
@@ -777,10 +827,7 @@ const deliverToSubscriptions = async (
         subscriptionId: subscriptions[i]?.id,
         eventId: event.id,
         eventType: event.type,
-        error:
-          result.reason instanceof Error
-            ? result.reason.message
-            : String(result.reason),
+        error: errorSummary(result.reason),
       });
     }
   });
@@ -813,9 +860,12 @@ const processDueDeliveries = async (
           delivery.subscriptionId,
         );
 
-        if (!subscription?.enabled) {
+        if (
+          !subscription?.enabled ||
+          subscription.organizationId !== delivery.organizationId
+        ) {
           await recordSafely("delivery", context, () =>
-            deps.store.updateDelivery(delivery.id, {
+            deps.store.updateDelivery(delivery.id, delivery.attempts, {
               status: "failed",
               errorClass: "unavailable",
               error: "Subscription disabled or deleted",
@@ -843,7 +893,7 @@ const processDueDeliveries = async (
           });
         } else {
           await recordSafely("delivery", context, () =>
-            deps.store.updateDelivery(delivery.id, {
+            deps.store.updateDelivery(delivery.id, delivery.attempts, {
               status: "dlq",
               errorClass: "payload",
               error: "Delivery has no event to send",
@@ -863,7 +913,7 @@ const processDueDeliveries = async (
       } catch (err) {
         logger.error("Subscription delivery retry crashed", {
           ...context,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorSummary(err),
         });
       }
     }),
@@ -886,7 +936,7 @@ const startRetryPoller = (): ReturnType<typeof setInterval> => {
       await processDueDeliveries();
     } catch (err) {
       logger.error("Subscription retry poller error", {
-        error: err instanceof Error ? err.message : String(err),
+        error: errorSummary(err),
       });
     } finally {
       running = false;
