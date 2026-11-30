@@ -1,3 +1,14 @@
+/** Rejection from {@link withTimeout}; the operation may still be running */
+export class TimeoutError extends Error {
+  readonly label: string;
+
+  constructor(label: string, ms: number) {
+    super(`Iggy operation '${label}' timed out after ${ms}ms`);
+    this.name = "TimeoutError";
+    this.label = label;
+  }
+}
+
 /**
  * Reject if `operation` does not settle within `ms` milliseconds.
  *
@@ -16,11 +27,7 @@ export const withTimeout = <T>(
   let timer: ReturnType<typeof setTimeout>;
 
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(new Error(`Iggy operation '${label}' timed out after ${ms}ms`)),
-      ms,
-    );
+    timer = setTimeout(() => reject(new TimeoutError(label, ms)), ms);
   });
 
   return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));

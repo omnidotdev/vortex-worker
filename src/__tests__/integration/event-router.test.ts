@@ -13,11 +13,8 @@ import { describe, expect, it } from "bun:test";
 import "./setup";
 
 import { evaluateCel, invalidateCelCache } from "../../events/cel-evaluator";
-import {
-  applyTransform,
-  evaluateCondition,
-  isDuplicate,
-} from "../../events/router";
+import { claimEvent } from "../../events/dedup";
+import { applyTransform, evaluateCondition } from "../../events/router";
 
 import type { Redis } from "iovalkey";
 import type { OmniEvent } from "../../events/types";
@@ -36,6 +33,17 @@ const makeEvent = (overrides: Partial<OmniEvent> = {}): OmniEvent => ({
   organizationId: "org-test",
   ...overrides,
 });
+
+/**
+ * True when `claimEvent` treats the event as a duplicate (it returns no
+ * claim). The claim lifecycle itself is covered in `events/__tests__/dedup`
+ */
+const isDuplicate = async (
+  cache: Redis | null,
+  organizationId: string,
+  dedupKey: string | undefined,
+): Promise<boolean> =>
+  (await claimEvent(cache, organizationId, dedupKey)) === null;
 
 /**
  * Simulate `matchGlobPattern` behavior to test routing logic.
@@ -233,7 +241,7 @@ describe("event routing pipeline", () => {
   // Dedup via idempotency key (idempotencyKey, falling back to event id).
   // NOTE: the dedup key is deliberately NOT the correlationId, which is shared
   // across related events; keying on it would drop every related event but the
-  // first. `isDuplicate` takes whatever dedup key the caller resolves.
+  // first. `claimEvent` takes whatever dedup key the caller resolves.
   // ---------------------------------------------------------------------------
 
   describe("duplicate event detection", () => {

@@ -10,7 +10,7 @@ import { Client, Partitioning, PollingStrategy } from "apache-iggy";
 import { CompressionAlgorithm } from "apache-iggy/dist/wire/topic/topic.utils.js";
 
 import logger from "lib/logger";
-import { withTimeout } from "./withTimeout";
+import { TimeoutError, withTimeout } from "./withTimeout";
 
 import type { DlqEvent, EventHandler, EventsConfig, OmniEvent } from "./types";
 
@@ -20,7 +20,7 @@ const STREAM_ID = "omni-events";
 // Per-pod named consumer id. Each worker replica MUST use a distinct id: two
 // clients polling the same single (kind 1) consumer id concurrently deadlock on
 // our server version (every poll hangs forever). With distinct ids each replica
-// drains independently and routeEvent's correlationId dedup keeps each event a
+// drains independently and routeEvent's dedup claim keeps each event a
 // single dispatch across replicas.
 const CONSUMER_ID = `vortex-worker-${process.env.HOSTNAME ?? crypto.randomUUID()}`;
 const POLL_INTERVAL_MS = 100;
@@ -33,6 +33,10 @@ const IGGY_OP_TIMEOUT_MS = 5000;
 // subscription delivery, a stuck dispatch) would freeze the whole consumer.
 // On timeout the event is sent to the DLQ and the loop moves on.
 const HANDLER_TIMEOUT_MS = 20_000;
+// Delays between handler attempts. A failed routing releases its dedup claim,
+// so a retry re-routes the event; only after the last attempt is it sent to
+// the DLQ. Kept short because the poll loop waits on them
+const HANDLER_RETRY_DELAYS_MS = [500, 2_000];
 const BATCH_SIZE = 10;
 const DEFAULT_PARTITIONS = 3;
 // Forget the "missing topic" set roughly every minute (cycles run ~every 100ms)
@@ -43,6 +47,45 @@ const RETENTION_SECONDS = 90 * 24 * 60 * 60;
 
 // Token bucket defaults — VORTEX_MAX_EVENTS_PER_SECOND env var overrides
 const DEFAULT_MAX_EVENTS_PER_SECOND = 50;
+
+/**
+ * True when a handler error may leave its work running: the consumer's
+ * handler deadline or the router's route deadline. Retrying then could route
+ * the event twice, and the router settles its claim when that work ends
+ */
+const isLiveTimeout = (err: unknown): boolean =>
+  err instanceof TimeoutError &&
+  (err.label.startsWith("handler:") || err.label.startsWith("route:"));
+
+/**
+ * Run `fn`, retrying after each delay in `delaysMs` while it fails with a
+ * retryable error. Rethrows the last error
+ */
+export const runWithRetry = async (
+  fn: () => Promise<void>,
+  {
+    delaysMs,
+    isRetryable = (err) => !isLiveTimeout(err),
+    onRetry,
+    sleep = (ms) => Bun.sleep(ms),
+  }: {
+    delaysMs: readonly number[];
+    isRetryable?: (err: unknown) => boolean;
+    onRetry?: (err: unknown, attempt: number) => void;
+    sleep?: (ms: number) => Promise<unknown>;
+  },
+): Promise<void> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const delay = delaysMs[attempt - 1];
+      if (delay === undefined || !isRetryable(err)) throw err;
+      onRetry?.(err, attempt);
+      await sleep(delay);
+    }
+  }
+};
 
 class EventsConsumer {
   #config: EventsConfig;
@@ -330,8 +373,8 @@ class EventsConsumer {
     // SDK's `Next` strategy stalls after the first batch on our server version,
     // so we track the next offset per partition ourselves: seed it from the
     // server-stored offset on first poll, then advance past each batch. The two
-    // worker replicas may both poll the same offset; routeEvent's correlationId
-    // dedup makes a re-delivered event a no-op, so each event dispatches once.
+    // worker replicas may both poll the same offset; routeEvent's dedup claim
+    // makes a re-delivered event a no-op, so each event dispatches once.
     const consumer = { kind: 1 as const, id: CONSUMER_ID };
 
     for (let partitionId = 0; partitionId < DEFAULT_PARTITIONS; partitionId++) {
@@ -401,10 +444,24 @@ class EventsConsumer {
 
         try {
           await this.#consumeToken();
-          await withTimeout(
-            this.#handler(event),
-            HANDLER_TIMEOUT_MS,
-            `handler:${event.type}`,
+          await runWithRetry(
+            () =>
+              withTimeout(
+                this.#handler(event),
+                HANDLER_TIMEOUT_MS,
+                `handler:${event.type}`,
+              ),
+            {
+              delaysMs: HANDLER_RETRY_DELAYS_MS,
+              onRetry: (err, attempt) =>
+                logger.warn("Event handler failed, retrying", {
+                  eventId: event.id,
+                  type: event.type,
+                  topic: topicId,
+                  attempt,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+            },
           );
         } catch (err) {
           logger.error("Event handler failed", {

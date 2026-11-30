@@ -10,6 +10,7 @@ import { Pool } from "pg";
 
 import { OutboundRequestBlockedError } from "lib/ssrf";
 import {
+  DeliveryRecordError,
   MAX_ATTEMPTS_CAP,
   backoffDelayMs,
   buildPayloadBody,
@@ -17,6 +18,7 @@ import {
   deliverToSubscriptions,
   maxAttemptsFor,
   processDueDeliveries,
+  queueSubscriptionDeliveries,
   toEventSnapshot,
 } from "../subscription-delivery";
 
@@ -89,6 +91,13 @@ const makeHarness = (responses: Array<number | Error>) => {
 
   const store: DeliveryStore = {
     createDelivery: async (values) => {
+      // Same "already recorded for this event" rule as the database store
+      const exists = [...deliveries.values()].some(
+        (d) =>
+          d.subscriptionId === values.subscriptionId &&
+          d.eventId === values.eventId,
+      );
+      if (exists) return null;
       const id = `delivery-${++nextId}`;
       deliveries.set(id, {
         id,
@@ -343,13 +352,40 @@ describe("deliverToSubscriptions", () => {
     expect(String(row?.error)).not.toContain("boom");
   });
 
-  it("still sends when the delivery cannot be recorded", async () => {
+  it("fails the event instead of sending untracked when a delivery cannot be recorded", async () => {
     const h = makeHarness([200]);
     h.deps.store.createDelivery = async () => {
       throw new Error("db down");
     };
-    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    await expect(
+      deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps),
+    ).rejects.toBeInstanceOf(DeliveryRecordError);
+    expect(h.requests).toHaveLength(0);
+  });
+
+  it("still attempts the recorded deliveries when another one fails to record", async () => {
+    const h = makeHarness([200]);
+    const create = h.deps.store.createDelivery;
+    h.deps.store.createDelivery = async (values) => {
+      if (values.subscriptionId === "b") throw new Error("db down");
+      return create(values);
+    };
+    const err = await deliverToSubscriptions(
+      makeEvent(),
+      [
+        makeSubscription({ id: "a", name: "a" }),
+        makeSubscription({ id: "b", name: "b" }),
+      ],
+      h.deps,
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DeliveryRecordError);
+    expect((err as DeliveryRecordError).failed).toBe(1);
+    await (err as DeliveryRecordError).attempts;
     expect(h.requests).toHaveLength(1);
+    expect([...h.deliveries.values()][0]).toMatchObject({
+      subscriptionId: "a",
+      status: "delivered",
+    });
   });
 
   it("delivers to every subscription independently", async () => {
@@ -364,6 +400,76 @@ describe("deliverToSubscriptions", () => {
     );
     expect(h.deliveries.size).toBe(2);
     expect(h.attempts).toHaveLength(2);
+  });
+});
+
+describe("queueSubscriptionDeliveries", () => {
+  it("resolves once every delivery is recorded, before the attempts settle", async () => {
+    const h = makeHarness([]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = h.deps.send;
+    h.deps.send = (async (...args: Parameters<typeof send>) => {
+      await gate;
+      return send(...args);
+    }) as typeof send;
+
+    const { attempts } = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [makeSubscription()],
+      h.deps,
+    );
+    const [row] = [...h.deliveries.values()];
+    expect(row).toMatchObject({ status: "queued", attempts: 0 });
+
+    release();
+    await attempts;
+    expect(row).toMatchObject({ status: "delivered", attempts: 1 });
+  });
+
+  it("a retried event skips subscriptions it already recorded", async () => {
+    const h = makeHarness([200, 200]);
+    const a = makeSubscription({ id: "a", name: "a" });
+    const b = makeSubscription({ id: "b", name: "b" });
+    const create = h.deps.store.createDelivery;
+    let failB = true;
+    h.deps.store.createDelivery = async (values) => {
+      if (values.subscriptionId === "b" && failB) throw new Error("db down");
+      return create(values);
+    };
+
+    const err = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [a, b],
+      h.deps,
+    ).catch((e: unknown) => e);
+    await (err as DeliveryRecordError).attempts;
+
+    failB = false;
+    const { attempts } = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [a, b],
+      h.deps,
+    );
+    await attempts;
+
+    expect(
+      [...h.deliveries.values()].map((d) => d.subscriptionId).sort(),
+    ).toEqual(["a", "b"]);
+    expect(h.requests).toHaveLength(2);
+  });
+
+  it("records nothing and resolves for no subscriptions", async () => {
+    const h = makeHarness([]);
+    const { attempts } = await queueSubscriptionDeliveries(
+      makeEvent(),
+      [],
+      h.deps,
+    );
+    await attempts;
+    expect(h.deliveries.size).toBe(0);
   });
 });
 
@@ -500,7 +606,11 @@ describe("failure handling", () => {
     });
     try {
       process.env.LOG_LEVEL = "debug";
-      await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+      await deliverToSubscriptions(
+        makeEvent(),
+        [makeSubscription()],
+        h.deps,
+      ).catch(() => {});
     } finally {
       error.mockRestore();
     }
