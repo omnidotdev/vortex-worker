@@ -43,8 +43,10 @@ const memoryStore = () => {
   return { store, counts };
 };
 
+// Values are typed as strings by the shared billing type, but Aether sends raw
+// JSON, so tests feed both shapes
 const entitlements = (
-  values: Record<string, string>,
+  values: Record<string, string | number | boolean>,
 ): EntitlementsResponse => ({
   billingAccountId: "ba-1",
   entityType: "organization",
@@ -54,7 +56,7 @@ const entitlements = (
     id: featureKey,
     productId: "vortex",
     featureKey,
-    value,
+    value: value as string,
     source: "plan",
     validFrom: "2026-01-01T00:00:00Z",
     validUntil: null,
@@ -244,6 +246,56 @@ describe("entitlement resolution", () => {
     expect(parseLimitValue("")).toBeNull();
     expect(parseLimitValue("-5")).toBeNull();
     expect(parseLimitValue(undefined)).toBeNull();
+  });
+
+  it("parses the raw JSON values Aether actually sends", () => {
+    expect(parseLimitValue(250000)).toBe(250000);
+    expect(parseLimitValue(0)).toBe(0);
+    expect(parseLimitValue(-1)).toBe(UNLIMITED);
+    expect(parseLimitValue(12.9)).toBe(12);
+    expect(parseLimitValue(true)).toBe(1);
+    expect(parseLimitValue(false)).toBe(0);
+    expect(parseLimitValue(" 2500 ")).toBe(2500);
+  });
+
+  it("returns null for a numeric or structured value it cannot trust", () => {
+    expect(parseLimitValue(-7)).toBeNull();
+    expect(parseLimitValue(Number.NaN)).toBeNull();
+    expect(parseLimitValue(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(parseLimitValue({ limit: 5 })).toBeNull();
+    expect(parseLimitValue([1])).toBeNull();
+  });
+
+  it("resolves the numeric limit Aether sends on the wire", () => {
+    // The platform workspace's plan as Aether serves it: a JSON number
+    // limit and a string tier. This used to throw, failing every run start
+    const plan = entitlements({
+      tier: "team",
+      max_executions_per_month: 250000,
+    });
+
+    expect(
+      resolveLimit(plan, "max_executions_per_month", DEFAULTS, "vortex"),
+    ).toBe(250_000);
+    expect(
+      resolveLimit(
+        entitlements({ tier: "pro", max_executions_per_month: -1 }),
+        "max_executions_per_month",
+        DEFAULTS,
+        "vortex",
+      ),
+    ).toBe(UNLIMITED);
+  });
+
+  it("reads a non-string tier as the free tier", () => {
+    expect(
+      resolveLimit(
+        entitlements({ tier: 3, max_executions_per_month: "garbage" }),
+        "max_executions_per_month",
+        DEFAULTS,
+        "vortex",
+      ),
+    ).toBe(2500);
   });
 
   it("falls back to the tier default when the value is unparseable", () => {
