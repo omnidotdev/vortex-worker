@@ -176,9 +176,29 @@ export {
   VORTEX_PUBLIC_URL,
 };
 
+/**
+ * Warnings for optional integrations left unset, each naming the variable and
+ * the feature it turns off. The worker still boots without any of them
+ */
+export function optionalEnvWarnings(
+  env: Record<string, string | undefined>,
+): string[] {
+  const warnings: string[] = [];
+
+  if (!env.AUTHZ_API_URL)
+    warnings.push("AUTHZ_API_URL not set, authorization disabled");
+  if (!env.BILLING_API_URL)
+    warnings.push("BILLING_API_URL not set, billing disabled");
+  if (!env.CHRONICLE_API_URL)
+    warnings.push("CHRONICLE_API_URL not set, audit logging disabled");
+  // The key the fractal-email-send workflow looks recipients up on the Vortex
+  // suppression list with; without it that workflow sends with Herald's
+  // suppressions only
+  if (!env.VORTEX_API_KEY)
+    warnings.push("VORTEX_API_KEY not set, email suppression check disabled");
+
+  return warnings;
+}
+
 // Startup warnings for optional integrations
-if (!AUTHZ_API_URL)
-  console.warn("AUTHZ_API_URL not set, authorization disabled");
-if (!BILLING_API_URL) console.warn("BILLING_API_URL not set, billing disabled");
-if (!CHRONICLE_API_URL)
-  console.warn("CHRONICLE_API_URL not set, audit logging disabled");
+for (const warning of optionalEnvWarnings(process.env)) console.warn(warning);

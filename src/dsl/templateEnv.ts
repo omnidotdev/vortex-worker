@@ -28,6 +28,9 @@ export const PLATFORM_TEMPLATE_ENV_KEYS: readonly string[] = Object.freeze([
   "MANTLE_SERVICE_KEY",
   "ORG_SYNC_SERVICE_TOKEN",
   "SENDER_EMAIL_ADDRESS",
+  // The email suppression lookup key (vortex-api's EMAIL_SUPPRESSION_LOOKUP_KEY),
+  // which authorizes that lookup and nothing else. Never set it to
+  // INTERNAL_API_SECRET: that would hand templates the service principal
   "VORTEX_API_KEY",
   "VORTEX_API_URL",
 ]);
