@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 
-import { invalidateSchemaCache, validateEventData } from "./schema-validator";
+import {
+  compileSchema,
+  invalidateSchemaCache,
+  validateEventData,
+} from "./schema-validator";
 
 import type { SchemaEntry } from "./schema-validator";
 
@@ -180,5 +184,92 @@ describe("validateEventData", () => {
     if (!result.valid) {
       expect(result.errors.some((e) => e.includes("additional"))).toBe(true);
     }
+  });
+});
+
+describe("schema dialects", () => {
+  /** Shape the schema registry seeds: draft 2020-12 with a nullable field */
+  const DRAFT_2020: SchemaEntry = {
+    name: "test.draft2020",
+    enforcement: "strict",
+    payloadSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        organizationId: { type: "string" },
+        banner: { type: ["string", "null"] },
+        organizationType: { type: "string", enum: ["personal", "team"] },
+      },
+      required: ["organizationId"],
+      additionalProperties: false,
+    },
+  };
+
+  it("compiles and enforces a draft 2020-12 schema", () => {
+    expect(
+      validateEventData(
+        { organizationId: "o1", banner: null, organizationType: "team" },
+        DRAFT_2020,
+      ).valid,
+    ).toBe(true);
+    expect(
+      validateEventData(
+        { organizationId: "o1", organizationType: "other" },
+        DRAFT_2020,
+      ).valid,
+    ).toBe(false);
+  });
+
+  it("still handles a draft-07 schema", () => {
+    const draft07: SchemaEntry = {
+      ...DRAFT_2020,
+      name: "test.draft07",
+      payloadSchema: {
+        ...DRAFT_2020.payloadSchema,
+        $schema: "http://json-schema.org/draft-07/schema#",
+      },
+    };
+    expect(validateEventData({ organizationId: "o1" }, draft07).valid).toBe(
+      true,
+    );
+    expect(validateEventData({}, draft07).valid).toBe(false);
+  });
+
+  it("recompiles when a registered schema changes", () => {
+    expect(validateEventData({ organizationId: "o1" }, DRAFT_2020).valid).toBe(
+      true,
+    );
+    const tightened: SchemaEntry = {
+      ...DRAFT_2020,
+      payloadSchema: {
+        ...DRAFT_2020.payloadSchema,
+        required: ["organizationId", "organizationType"],
+      },
+    };
+    expect(validateEventData({ organizationId: "o1" }, tightened).valid).toBe(
+      false,
+    );
+  });
+
+  it("never drops events for a schema that does not compile", () => {
+    const broken: SchemaEntry = {
+      name: "test.broken",
+      enforcement: "strict",
+      payloadSchema: { type: "not-a-type" },
+    };
+    const result = validateEventData({ anything: 1 }, broken);
+    expect(result.valid).toBe(true);
+  });
+});
+
+describe("compileSchema", () => {
+  it("compiles a 2020-12 schema that the draft-07 class rejects", () => {
+    expect(() =>
+      compileSchema({
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { a: { type: ["string", "null"] } },
+      }),
+    ).not.toThrow();
   });
 });
