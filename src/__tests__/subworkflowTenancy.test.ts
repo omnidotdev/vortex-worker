@@ -23,7 +23,9 @@ type Predicate =
   | { op: "eq"; col: unknown; val: unknown }
   | { op: "and"; conds: Predicate[] };
 
-const drizzle = await import("drizzle-orm");
+// Snapshot, not the live namespace: the mock rewrites the namespace in place,
+// so restoring to it would keep the mock
+const drizzle = { ...(await import("drizzle-orm")) };
 mock.module("drizzle-orm", () => ({
   ...drizzle,
   eq: (col: unknown, val: unknown): Predicate => ({ op: "eq", col, val }),
