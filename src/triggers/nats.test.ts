@@ -2,7 +2,7 @@
  * NATS Trigger Runner Tests
  */
 
-import { describe, expect, it, mock } from "bun:test";
+import { afterAll, describe, expect, it, mock } from "bun:test";
 
 // Stub db
 const mockInsert = mock(() => ({
@@ -72,16 +72,28 @@ mock.module("nats", () => ({
   ),
 }));
 
-// Stub db/schema
+// Stub db/schema and drizzle-orm. `mock.module` replaces a module for the
+// whole test run, so each stub keeps the real exports and is restored once
+// this file is done, leaving later files the real modules
+const actualSchema = { ...(await import("db/schema")) };
 mock.module("db/schema", () => ({
+  ...actualSchema,
   workflowTable: {},
   workflowRunTable: {},
 }));
+afterAll(() => {
+  mock.module("db/schema", () => actualSchema);
+});
 
 // Stub drizzle-orm
+const actualDrizzle = { ...(await import("drizzle-orm")) };
 mock.module("drizzle-orm", () => ({
+  ...actualDrizzle,
   eq: mock((col: unknown, val: unknown) => ({ col, val })),
 }));
+afterAll(() => {
+  mock.module("drizzle-orm", () => actualDrizzle);
+});
 
 // Stub the run-cap admission (exercised in src/__tests__/runCap.test.ts)
 mock.module("billing/runCap", () => ({

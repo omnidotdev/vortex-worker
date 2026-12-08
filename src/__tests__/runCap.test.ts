@@ -385,10 +385,12 @@ describe("every run start is admitted against the cap", () => {
     it(`${file} calls admitRuns before each run insert`, () => {
       const source = readFileSync(join(srcDir, file), "utf8");
       const inserts = source.split(".insert(workflowRunTable)").length - 1;
-      const admissions = source.split("await admitRuns(").length - 1;
+      // The router takes admitRuns as an injected dependency (`deps.admitRuns`)
+      const admission = /await (?:deps\.)?admitRuns\(/g;
+      const admissions = source.match(admission)?.length ?? 0;
 
       expect(admissions).toBeGreaterThanOrEqual(inserts);
-      expect(source.indexOf("await admitRuns(")).toBeLessThan(
+      expect(source.search(admission)).toBeLessThan(
         source.indexOf(".insert(workflowRunTable)"),
       );
     });
