@@ -307,9 +307,10 @@ export const dslWorkflow = CreateTaskWorkflow({
             runLogger.warn("Failed to log step complete", { error: e });
           }
 
-          ctx.log(
-            `Step ${step.id} completed with result: ${JSON.stringify(result)}`,
-          );
+          // Never log the result itself: it can hold customer data (e.g.
+          // member emails) and is already kept in the run history via
+          // logStepComplete
+          ctx.log(`Step ${step.id} completed`);
           runLogger.debug("Step completed", { stepId: step.id });
 
           queue.push(...nextSteps);
