@@ -618,6 +618,8 @@ export const eventSubscriptionTable = pgTable(
     description: text(),
     sourcePattern: text("source_pattern"),
     typePattern: text("type_pattern").notNull(),
+    /** Optional CEL condition over the event envelope (`event.*`), fail-closed */
+    condition: text(),
     targetUrl: text("target_url").notNull(),
     hmacSecret: text("hmac_secret").notNull(),
     signatureHeader: text("signature_header")

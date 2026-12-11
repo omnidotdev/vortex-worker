@@ -58,6 +58,7 @@ const makeSubscription = (
   organizationId: ORG,
   name: "synapse-idp-user-deleted",
   description: null,
+  condition: null,
   sourcePattern: null,
   typePattern: "gatekeeper.user.deleted",
   targetUrl: "https://api.synapse.example/webhooks/idp",
