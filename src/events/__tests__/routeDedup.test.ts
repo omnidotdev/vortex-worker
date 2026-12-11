@@ -398,3 +398,42 @@ describe("routeEvent tier sync", () => {
     expect(h.pushes.filter((p) => p.name === "tier:sync")).toHaveLength(1);
   });
 });
+
+describe("routeEvent subscription conditions", () => {
+  const scoped = (id: string, workspaceId: string) =>
+    ({
+      ...SUBSCRIPTION,
+      id,
+      condition: `event.data.workspaceId == "${workspaceId}"`,
+    }) as unknown as EventSubscription;
+
+  it("delivers only to subscriptions whose condition the event satisfies", async () => {
+    const h = makeHarness();
+    h.setLookup(async () => [
+      SUBSCRIPTION,
+      scoped("sub-w1", "w1"),
+      scoped("sub-w2", "w2"),
+    ]);
+
+    await routeEvent(h.event, h.deps);
+
+    expect(h.recorded).toEqual([
+      { eventId: "evt-1", subscriptionIds: ["sub-1", "sub-w1"] },
+    ]);
+  });
+
+  it("a condition that does not parse matches nothing", async () => {
+    const h = makeHarness();
+    h.setLookup(async () => [
+      {
+        ...SUBSCRIPTION,
+        id: "sub-bad",
+        condition: 'event.data.workspaceId == "',
+      } as unknown as EventSubscription,
+    ]);
+
+    await routeEvent(h.event, h.deps);
+
+    expect(h.recorded).toHaveLength(0);
+  });
+});

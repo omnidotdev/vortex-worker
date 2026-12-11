@@ -466,6 +466,9 @@ async function dispatchEvent(
     if (!matchGlobPattern(sub.typePattern, event.type)) return false;
     if (sub.sourcePattern && !matchGlobPattern(sub.sourcePattern, event.source))
       return false;
+    // The condition narrows a pattern match further, e.g. a product-managed
+    // subscription scoped to one workspace's payload; it fails closed
+    if (sub.condition && !evaluateCel(sub.condition, event)) return false;
     return true;
   });
 
