@@ -26,6 +26,7 @@ import {
 import { and, asc, eq, inArray, lte } from "drizzle-orm";
 import jsonata from "jsonata";
 
+import { openTargetUrl } from "lib/crypto/targetUrl";
 import logger from "lib/logger";
 import Sentry from "lib/sentry";
 import { OutboundRequestBlockedError, guardedFetch } from "lib/ssrf";
@@ -64,7 +65,9 @@ const QUEUED_STATUSES = ["queued", "pending"] as const;
 
 /**
  * Why an attempt failed. `payload` and `blocked` are permanent (retrying
- * cannot help); `unavailable` means the subscription was disabled or deleted
+ * cannot help); `unavailable` means the subscription was disabled or deleted;
+ * `target` means the sealed target URL could not be opened (a missing or
+ * mismatched `ENCRYPTION_KEY`), retried so a fixed key lets it finish
  */
 export type DeliveryErrorClass =
   | "http_4xx"
@@ -74,7 +77,8 @@ export type DeliveryErrorClass =
   | "network"
   | "blocked"
   | "payload"
-  | "unavailable";
+  | "unavailable"
+  | "target";
 
 const PERMANENT_ERROR_CLASSES: ReadonlySet<DeliveryErrorClass> = new Set([
   "payload",
@@ -200,6 +204,27 @@ class DeliveryHttpError extends Error {
     this.httpStatus = httpStatus;
   }
 }
+
+/** Typed error for a sealed target URL that could not be opened */
+class DeliveryTargetError extends Error {
+  constructor() {
+    super("Target URL could not be decrypted");
+    this.name = "DeliveryTargetError";
+  }
+}
+
+/**
+ * Open the subscription's stored target for this attempt only. The decrypt
+ * error is replaced so nothing about the stored value reaches a log or the
+ * attempt record
+ */
+const openDeliveryTarget = (stored: string): string => {
+  try {
+    return openTargetUrl(stored);
+  } catch {
+    throw new DeliveryTargetError();
+  }
+};
 
 /** Typed error for a request body that could not be built */
 class DeliveryPayloadError extends Error {
@@ -335,6 +360,9 @@ export const classifyError = (
   }
   if (err instanceof DeliveryPayloadError) {
     return { errorClass: "payload", httpStatus: null, error: err.message };
+  }
+  if (err instanceof DeliveryTargetError) {
+    return { errorClass: "target", httpStatus: null, error: err.message };
   }
   if (
     err instanceof OutboundRequestBlockedError &&
@@ -488,12 +516,13 @@ const attemptDelivery = async (
       body,
       deps.now().getTime(),
     );
+    const targetUrl = openDeliveryTarget(subscription.targetUrl);
 
     // Outbound guard: http(s) only, resolved address vetted and pinned,
     // redirects re-vetted. Only platform subscriptions may use the internal
     // host whitelist
     const response = await deps.send(
-      subscription.targetUrl,
+      targetUrl,
       {
         method: "POST",
         headers: {
