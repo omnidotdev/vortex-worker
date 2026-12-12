@@ -620,6 +620,11 @@ export const eventSubscriptionTable = pgTable(
     typePattern: text("type_pattern").notNull(),
     /** Optional CEL condition over the event envelope (`event.*`), fail-closed */
     condition: text(),
+    /**
+     * Delivery target, sealed by vortex-api (`enc:v1:` prefix) since it can
+     * carry a credential; open only with `lib/crypto/targetUrl` at delivery.
+     * Rows stored before sealing hold plaintext until the API backfills them
+     */
     targetUrl: text("target_url").notNull(),
     hmacSecret: text("hmac_secret").notNull(),
     signatureHeader: text("signature_header")

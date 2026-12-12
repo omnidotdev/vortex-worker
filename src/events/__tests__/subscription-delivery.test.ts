@@ -21,6 +21,7 @@ import {
   queueSubscriptionDeliveries,
   toEventSnapshot,
 } from "../subscription-delivery";
+import { sealLikeApi } from "./sealLikeApi";
 
 import type { EventSubscription } from "db/schema";
 import type {
@@ -629,6 +630,75 @@ describe("failure handling", () => {
     expect(row).toMatchObject({ status: "failed", errorClass: "unavailable" });
     expect(h.requests).toHaveLength(1);
   });
+});
+
+describe("sealed targets", () => {
+  const KEY = Buffer.alloc(32, 7).toString("base64");
+  const TOKEN_URL =
+    "https://hooks.slack.com/services/T0000/B0000/abcdefghijklmnopqrstWXYZ";
+
+  const withKey = async (key: string | undefined, run: () => Promise<void>) => {
+    const saved = process.env.ENCRYPTION_KEY;
+    if (key === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = key;
+    try {
+      await run();
+    } finally {
+      if (saved === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = saved;
+    }
+  };
+
+  it("opens a sealed target only for the outbound request", () =>
+    withKey(KEY, async () => {
+      const h = makeHarness([200]);
+      await deliverToSubscriptions(
+        makeEvent(),
+        [makeSubscription({ targetUrl: sealLikeApi(TOKEN_URL, KEY) })],
+        h.deps,
+      );
+
+      expect(h.requests.map((r) => r.url)).toEqual([TOKEN_URL]);
+      const stored = JSON.stringify([...h.deliveries.values(), ...h.attempts]);
+      expect(stored).not.toContain("hooks.slack.com");
+      expect([...h.deliveries.values()][0]).toMatchObject({
+        status: "delivered",
+      });
+    }));
+
+  it("still delivers to a legacy plaintext target", () =>
+    withKey(KEY, async () => {
+      const h = makeHarness([200]);
+      await deliverToSubscriptions(
+        makeEvent(),
+        [makeSubscription({ targetUrl: TOKEN_URL })],
+        h.deps,
+      );
+
+      expect(h.requests.map((r) => r.url)).toEqual([TOKEN_URL]);
+    }));
+
+  it("retries, without sending, when the target cannot be opened", () =>
+    withKey(undefined, async () => {
+      const h = makeHarness([]);
+      await deliverToSubscriptions(
+        makeEvent(),
+        [makeSubscription({ targetUrl: sealLikeApi(TOKEN_URL, KEY) })],
+        h.deps,
+      );
+
+      expect(h.requests).toHaveLength(0);
+      expect(h.attempts).toEqual([
+        expect.objectContaining({
+          outcome: "failed",
+          errorClass: "target",
+          error: "Target URL could not be decrypted",
+        }),
+      ]);
+      expect([...h.deliveries.values()][0]).toMatchObject({
+        status: "queued",
+      });
+    }));
 });
 
 describe("retry policy", () => {

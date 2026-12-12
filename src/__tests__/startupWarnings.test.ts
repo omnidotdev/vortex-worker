@@ -21,6 +21,7 @@ const configured = {
   BILLING_API_URL: "https://billing.test",
   CHRONICLE_API_URL: "https://chronicle.test",
   VORTEX_API_KEY: "lookup-key",
+  ENCRYPTION_KEY: "key",
 };
 
 describe("optionalEnvWarnings", () => {

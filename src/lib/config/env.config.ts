@@ -196,6 +196,12 @@ export function optionalEnvWarnings(
   // suppressions only
   if (!env.VORTEX_API_KEY)
     warnings.push("VORTEX_API_KEY not set, email suppression check disabled");
+  // vortex-api seals subscription target URLs with this key; without it a
+  // sealed target cannot be opened and its deliveries fail (class `target`)
+  if (!env.ENCRYPTION_KEY)
+    warnings.push(
+      "ENCRYPTION_KEY not set, delivery to encrypted subscription targets disabled",
+    );
 
   return warnings;
 }
