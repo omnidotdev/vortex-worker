@@ -95,6 +95,14 @@ describe("resolveTemplateEnv", () => {
     }
   });
 
+  it("keeps the env the seeded Bifrost job workflows read", () => {
+    // vortex-api seeds bifrost-reminders-digest with these; a dropped key
+    // resolves to "" and the job call is refused
+    for (const key of ["BIFROST_API_URL", "BIFROST_JOBS_KEY"]) {
+      expect(PLATFORM_TEMPLATE_ENV_KEYS).toContain(key);
+    }
+  });
+
   it("fails closed when the platform org is unset", () => {
     expect(resolveTemplateEnv(undefined, undefined, fakeEnv)).toEqual({});
     expect(resolveTemplateEnv("", "", fakeEnv)).toEqual({});

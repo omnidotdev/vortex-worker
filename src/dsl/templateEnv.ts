@@ -18,6 +18,10 @@
  */
 export const PLATFORM_TEMPLATE_ENV_KEYS: readonly string[] = Object.freeze([
   "AUTH_API_URL",
+  // Bifrost's scheduled-job endpoints (e.g. the staff reminder digest), and the
+  // key that authorizes those endpoints and nothing else
+  "BIFROST_API_URL",
+  "BIFROST_JOBS_KEY",
   "EMAIL_RENDER_SECRET",
   "FRACTAL_APP_URL",
   "FRACTAL_SENDER_EMAIL_ADDRESS",
