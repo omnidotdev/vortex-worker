@@ -18,6 +18,7 @@ import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
 import { executeConnectorAction } from "../connectors/executor";
 import { getDb } from "../db";
+import { redactError } from "../db/redact";
 import { createWorkflowRun } from "../db/runLogger";
 import { rivetGraphTable, workflowRunTable, workflowTable } from "../db/schema";
 import { isInitialized, publish } from "../events/publisher";
@@ -37,6 +38,7 @@ import { endSpan, startStepSpan } from "../tracing/propagation";
 import { registerCollect } from "./collect-state";
 import executeSaga from "./saga-executor";
 import { resolveTemplateEnv } from "./templateEnv";
+import { StepType } from "./types";
 import WindowStateManager from "./window-state";
 
 import type { PluginCallResult } from "../plugins/types";
@@ -384,6 +386,21 @@ const INTEGRATION_TO_CONNECTOR: Record<string, string> = {
   crypto: "@activepieces/piece-crypto",
 };
 
+/**
+ * Reject a step whose type the DSL does not define, naming only its id and
+ * type. Without this the exhaustive match throws an error that embeds the
+ * whole step (its config, headers, and credentials) in the run record
+ */
+function assertKnownStepType(step: Step): void {
+  const { type } = step as { type: unknown };
+  if (StepType.safeParse(type).success) return;
+
+  throw new ConfigError(
+    `Unknown step type "${String(type).slice(0, 64)}" in step "${String(step.id).slice(0, 128)}"`,
+    { stepId: step.id },
+  );
+}
+
 export function findTriggerStep(steps: Step[]): TriggerStep | undefined {
   return steps.find((s): s is TriggerStep => s.type === "trigger");
 }
@@ -442,6 +459,8 @@ export async function executeStep(
   const span = startStepSpan(step.id, step.type, step.name);
 
   try {
+    assertKnownStepType(step);
+
     const result = await match(step)
       .with({ type: "trigger" }, (s) => executeTrigger(s, ctx))
       .with({ type: "action" }, (s) => executeAction(s, ctx))
@@ -597,6 +616,8 @@ export async function executeStep(
 
     return { nextSteps, result };
   } catch (err) {
+    // Scrub credentials once, before the trace, run record, and engine see it
+    redactError(err);
     endSpan(span, err);
     throw err;
   }
@@ -950,6 +971,8 @@ async function executeStepInternal(
   step: Step,
   ctx: ExecutionContext,
 ): Promise<{ nextSteps: Step[]; result: unknown }> {
+  assertKnownStepType(step);
+
   const result = await match(step)
     .with({ type: "trigger" }, (s) => executeTrigger(s, ctx))
     .with({ type: "action" }, (s) => executeAction(s, ctx))

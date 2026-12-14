@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 
 import logger from "lib/logger";
 import { getDb } from "../db";
+import { redactError } from "../db/redact";
 import {
   createWorkflowRun,
   logStepComplete,
@@ -315,6 +316,10 @@ export const dslWorkflow = CreateTaskWorkflow({
 
           queue.push(...nextSteps);
         } catch (stepError) {
+          // Scrub credentials before the error reaches the run record, the
+          // failure event, the logs, or the engine's run history
+          redactError(stepError);
+
           // Log step failure (best-effort, DB failure should not mask the real error)
           try {
             await logStepFailed(dbRunId, step.id, stepError, organizationId);
@@ -365,6 +370,8 @@ export const dslWorkflow = CreateTaskWorkflow({
         completedSteps: Object.keys(execCtx.stepResults).length,
       };
     } catch (error) {
+      redactError(error);
+
       // Mark run as failed
       await markRunFailed(dbRunId, error, organizationId);
       runLogger.error("Workflow execution failed", {
