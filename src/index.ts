@@ -18,6 +18,7 @@ import { closeCache, initCache } from "lib/cache";
 import { HATCHET_CLIENT_TOKEN } from "lib/config/env.config";
 import { getHatchet } from "lib/hatchet";
 import { inspectHatchetToken } from "lib/hatchetToken";
+import { isInternalSecret } from "lib/internalSecret";
 import logger from "lib/logger";
 import EventsConsumer from "./events/consumer";
 import OutboxSweeper from "./events/outbox";
@@ -134,16 +135,6 @@ if (!resolvedSecret) {
   console.warn("INTERNAL_API_SECRET not set, internal endpoints unprotected");
 }
 
-/** Timing-safe secret comparison (hash both to fixed length to avoid length leak) */
-function secretsMatch(a: string, b: string): boolean {
-  const { createHash, timingSafeEqual } = require("node:crypto");
-
-  const hashA = createHash("sha256").update(a).digest();
-  const hashB = createHash("sha256").update(b).digest();
-
-  return timingSafeEqual(hashA, hashB);
-}
-
 // Token bucket rate limiter for /push-event
 const PUSH_EVENT_BUCKET_MAX = 100;
 const PUSH_EVENT_REFILL_RATE = 100; // tokens per second
@@ -213,7 +204,7 @@ async function main() {
           const auth = req.headers.get("authorization");
           if (
             !auth?.startsWith("Bearer ") ||
-            !secretsMatch(auth.slice(7), resolvedSecret)
+            !isInternalSecret(auth.slice(7))
           ) {
             return Response.json({ error: "Unauthorized" }, { status: 401 });
           }

@@ -6,10 +6,9 @@
 import { recordUsage } from "billing";
 import { and, eq } from "drizzle-orm";
 
-import { VortexError } from "lib/errors";
 import logger from "lib/logger";
 import { getDb } from "./index";
-import { redactSensitive } from "./redact";
+import { formatStoredError, redactSensitive } from "./redact";
 import { workflowRunTable, workflowStepLogTable } from "./schema";
 
 type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
@@ -126,15 +125,8 @@ export async function logStepFailed(
 ): Promise<void> {
   const db = getDb();
 
-  const baseMessage =
-    error instanceof Error
-      ? `${error.message}\n${error.stack || ""}`
-      : String(error);
-
-  const errorMessage =
-    error instanceof VortexError
-      ? `[${error.code}] ${baseMessage}`
-      : baseMessage;
+  // Never store a credential: a failing step's error can embed its config
+  const errorMessage = formatStoredError(error);
 
   await db
     .update(workflowStepLogTable)
@@ -237,15 +229,8 @@ export async function markRunFailed(
 ): Promise<void> {
   const db = getDb();
 
-  const baseMessage =
-    error instanceof Error
-      ? `${error.message}\n${error.stack || ""}`
-      : String(error);
-
-  const errorMessage =
-    error instanceof VortexError
-      ? `[${error.code}] ${baseMessage}`
-      : baseMessage;
+  // Never store a credential: a failing step's error can embed its config
+  const errorMessage = formatStoredError(error);
 
   await db
     .update(workflowRunTable)
