@@ -3,6 +3,7 @@ import { admitRuns } from "billing/runCap";
 import { and, eq } from "drizzle-orm";
 import { match } from "ts-pattern";
 
+import { escapeHtml } from "lib/emailSafety";
 import {
   CancelledError,
   ConfigError,
@@ -2495,6 +2496,10 @@ async function executeEmail(
 ): Promise<unknown> {
   const { email } = step;
 
+  // Template values inserted into an HTML body are escaped, unless the step
+  // marks its body as complete HTML that a renderer already escaped
+  const escapeBody = email.contentType === "html" && email.trustedHtml !== true;
+
   const result = await executeBuiltinAction(
     "builtin:email",
     "send",
@@ -2505,7 +2510,7 @@ async function executeEmail(
       from: email.from ? resolveValue(email.from, ctx) : undefined,
       replyTo: email.replyTo ? resolveValue(email.replyTo, ctx) : undefined,
       subject: resolveValue(email.subject, ctx),
-      body: resolveValue(email.body, ctx),
+      body: resolveValue(email.body, ctx, escapeBody ? escapeHtml : undefined),
       contentType: email.contentType,
       attachments: email.attachments,
     },
@@ -2854,18 +2859,27 @@ function resolveInputs(
 }
 
 /**
- * Resolve `{{ path }}` templates in a step input against the execution context
+ * Resolve `{{ path }}` templates in a step input against the execution context.
+ *
+ * With `encode`, every template value is converted to text and encoded for
+ * the output it lands in (e.g. HTML-escaped for an HTML email body), whether
+ * it is embedded in the string or is the whole string; the template's own
+ * literal text is left as written
  */
-export function resolveValue(value: unknown, ctx: ExecutionContext): unknown {
+export function resolveValue(
+  value: unknown,
+  ctx: ExecutionContext,
+  encode?: (text: string) => string,
+): unknown {
   if (typeof value !== "string") {
     // Recursively resolve objects and arrays
     if (Array.isArray(value)) {
-      return value.map((v) => resolveValue(v, ctx));
+      return value.map((v) => resolveValue(v, ctx, encode));
     }
     if (value && typeof value === "object") {
       const resolved: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        resolved[k] = resolveValue(v, ctx);
+        resolved[k] = resolveValue(v, ctx, encode);
       }
       return resolved;
     }
@@ -2882,14 +2896,15 @@ export function resolveValue(value: unknown, ctx: ExecutionContext): unknown {
       return "";
     }
 
-    return resolved;
+    return encode ? encode(String(resolved)) : resolved;
   }
 
   // Handle strings with embedded templates like "Hello {{name}}"
   if (value.includes("{{") && value.includes("}}")) {
     return value.replace(/\{\{([^}]+)\}\}/g, (_match, path) => {
       const resolved = getValueByPath(ctx, path.trim());
-      return resolved === undefined ? "" : String(resolved);
+      const text = resolved === undefined ? "" : String(resolved);
+      return encode ? encode(text) : text;
     });
   }
 

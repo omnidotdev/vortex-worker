@@ -6,6 +6,8 @@
 
 import { createNotificationProvider } from "@omnidotdev/providers";
 
+import { hasLineBreak, toHeaderLine } from "lib/emailSafety";
+
 import type { NotificationProvider } from "@omnidotdev/providers";
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
@@ -88,12 +90,25 @@ const sendEmail = async (
       to,
       cc,
       bcc,
-      subject,
+      subject: rawSubject,
       body,
       contentType = "text",
       from,
       replyTo,
     } = inputs as unknown as EmailSendInput;
+
+    // A line break in a header-bound value could start a new header (e.g. a
+    // Bcc), so a subject is flattened to one line and an address is refused
+    const subject =
+      typeof rawSubject === "string" ? toHeaderLine(rawSubject) : rawSubject;
+
+    if ([to, cc, bcc, from, replyTo].some(hasLineBreak)) {
+      return {
+        success: false,
+        error: "Email addresses cannot contain line breaks",
+        durationMs: performance.now() - startTime,
+      };
+    }
 
     if (!to) {
       return {
