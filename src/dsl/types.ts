@@ -596,6 +596,12 @@ export const EmailStep = BaseStep.extend({
     subject: z.string(),
     body: z.string(),
     contentType: z.enum(["text", "html"]).default("text"),
+    /**
+     * The body is complete HTML built by a renderer that escaped its own
+     * values (e.g. a code step's output), so its template values are inserted
+     * as-is. Leave unset otherwise: template values in an HTML body are escaped
+     */
+    trustedHtml: z.boolean().optional(),
     attachments: z
       .array(
         z.object({

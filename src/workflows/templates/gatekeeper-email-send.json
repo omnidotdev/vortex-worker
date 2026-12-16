@@ -51,7 +51,8 @@
         "from": "noreply@send.omni.dev",
         "subject": "{{steps['render'].output.subject}}",
         "body": "{{steps['render'].output.html}}",
-        "contentType": "html"
+        "contentType": "html",
+        "trustedHtml": true
       },
       "next": "end"
     },
