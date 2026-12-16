@@ -591,6 +591,8 @@ export const EmailStep = BaseStep.extend({
     cc: z.union([z.string(), z.array(z.string())]).optional(),
     bcc: z.union([z.string(), z.array(z.string())]).optional(),
     from: z.string().optional(),
+    /** Reply-To address; a template that resolves empty sends none */
+    replyTo: z.string().optional(),
     subject: z.string(),
     body: z.string(),
     contentType: z.enum(["text", "html"]).default("text"),
