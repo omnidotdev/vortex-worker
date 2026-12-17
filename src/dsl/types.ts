@@ -593,6 +593,13 @@ export const EmailStep = BaseStep.extend({
     from: z.string().optional(),
     /** Reply-To address; a template that resolves empty sends none */
     replyTo: z.string().optional(),
+    /**
+     * Sender to retry with, once, when Herald refuses `from` because its domain
+     * is not verified for the sending tenant (or the address is malformed). A
+     * template that resolves empty, or to `from` itself, never retries. Any
+     * other failure fails the step as before
+     */
+    fallbackFrom: z.string().optional(),
     subject: z.string(),
     body: z.string(),
     contentType: z.enum(["text", "html"]).default("text"),

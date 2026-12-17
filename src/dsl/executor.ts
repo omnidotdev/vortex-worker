@@ -32,6 +32,10 @@ import {
   getPluginHost,
   isBuiltinPlugin,
 } from "../plugins";
+import {
+  isSenderRefusal,
+  senderDomain,
+} from "../plugins/builtin/senderRefusal";
 import { getPluginRegistry } from "../plugins/registry";
 import { runExtismSandbox } from "../sandbox/extism";
 import {
@@ -2543,28 +2547,61 @@ async function executeEmail(
   // marks its body as complete HTML that a renderer already escaped
   const escapeBody = email.contentType === "html" && email.trustedHtml !== true;
 
-  const result = await executeBuiltinAction(
+  const from = email.from ? resolveValue(email.from, ctx) : undefined;
+  const inputs = {
+    to: resolveValue(email.to, ctx),
+    cc: email.cc ? resolveValue(email.cc, ctx) : undefined,
+    bcc: email.bcc ? resolveValue(email.bcc, ctx) : undefined,
+    from,
+    replyTo: email.replyTo ? resolveValue(email.replyTo, ctx) : undefined,
+    subject: resolveValue(email.subject, ctx),
+    body: resolveValue(email.body, ctx, escapeBody ? escapeHtml : undefined),
+    contentType: email.contentType,
+    attachments: email.attachments,
+  };
+  const pluginContext = {
+    workflowId: ctx.workflowId,
+    runId: ctx.runId,
+    stepId: step.id,
+    config: {},
+    secrets: {},
+  };
+
+  let result = await executeBuiltinAction(
     "builtin:email",
     "send",
-    {
-      to: resolveValue(email.to, ctx),
-      cc: email.cc ? resolveValue(email.cc, ctx) : undefined,
-      bcc: email.bcc ? resolveValue(email.bcc, ctx) : undefined,
-      from: email.from ? resolveValue(email.from, ctx) : undefined,
-      replyTo: email.replyTo ? resolveValue(email.replyTo, ctx) : undefined,
-      subject: resolveValue(email.subject, ctx),
-      body: resolveValue(email.body, ctx, escapeBody ? escapeHtml : undefined),
-      contentType: email.contentType,
-      attachments: email.attachments,
-    },
-    {
+    inputs,
+    pluginContext,
+  );
+
+  // A refused sender (e.g. a store's own domain not yet verified in Herald)
+  // must never cost the recipient the email: retry once from the fallback
+  const fallbackFrom = email.fallbackFrom
+    ? resolveValue(email.fallbackFrom, ctx)
+    : undefined;
+  if (
+    !result.success &&
+    typeof fallbackFrom === "string" &&
+    fallbackFrom.trim() !== "" &&
+    fallbackFrom !== from &&
+    isSenderRefusal(result.error)
+  ) {
+    logger.warn("Email sender refused, retrying from the fallback sender", {
       workflowId: ctx.workflowId,
       runId: ctx.runId,
       stepId: step.id,
-      config: {},
-      secrets: {},
-    },
-  );
+      refusedFrom: from,
+      refusedDomain: senderDomain(from),
+      error: result.error,
+    });
+
+    result = await executeBuiltinAction(
+      "builtin:email",
+      "send",
+      { ...inputs, from: fallbackFrom },
+      pluginContext,
+    );
+  }
 
   if (!result.success) {
     throw new ExecutionError("Email send failed", { error: result.error });
