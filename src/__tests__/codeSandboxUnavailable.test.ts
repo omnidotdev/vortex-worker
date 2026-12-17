@@ -93,9 +93,13 @@ describe("code step with an unavailable sandbox", () => {
       expect(error.message).not.toContain("WASI");
       expect(performance.now() - started).toBeLessThan(1_000);
 
-      expect(logged).toHaveBeenCalledTimes(1);
-      const [message, meta] = logged.mock.calls[0] ?? [];
-      expect(message).toContain("sandbox unavailable");
+      // The spy sees every error logged in the process, including late async
+      // work from other test files, so count only this step's log line
+      const sandboxLogs = logged.mock.calls.filter(([message]) =>
+        String(message).includes("sandbox unavailable"),
+      );
+      expect(sandboxLogs).toHaveLength(1);
+      const [, meta] = sandboxLogs[0] ?? [];
       expect(meta).toMatchObject({
         workflowId: "wf-1",
         runId: "run-1",
