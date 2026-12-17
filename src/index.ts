@@ -28,6 +28,7 @@ import { startRetryPoller } from "./events/subscription-delivery";
 import { getDefaultExecutor } from "./executor";
 import { initializeMCPServers } from "./mcp";
 import { getPluginRegistry } from "./plugins/registry";
+import { getWasmSandboxStatus } from "./sandbox/wasmAvailability";
 import { startAmqpTriggerRunner, stopAmqpTriggerRunner } from "./triggers/amqp";
 import { startCdcTriggerRunner, stopCdcTriggerRunner } from "./triggers/cdc";
 import {
@@ -145,6 +146,19 @@ const pushEventBucket = {
 
 async function main() {
   const hatchet = getHatchet();
+
+  // Code steps routed to the WASM isolate fail at once when it cannot start in
+  // this runtime; say so at boot instead of on the first such run
+  void getWasmSandboxStatus().then((status) => {
+    if (!status.available) {
+      logger.warn(
+        "WASM code sandbox unavailable, code steps that need it will fail",
+        {
+          reason: status.reason,
+        },
+      );
+    }
+  });
 
   // Spawn the health worker on HEALTH_PORT (8080). It runs on a dedicated
   // event loop so Iggy's blocking TCP I/O never delays probe responses.

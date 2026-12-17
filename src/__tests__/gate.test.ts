@@ -5,7 +5,7 @@
  * execute (create request) and check (poll status) actions.
  */
 
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, beforeEach, describe, expect, it, mock } from "bun:test";
 
 import type { PluginContext } from "../plugins/types";
 
@@ -50,9 +50,16 @@ const mockDb = {
   },
 };
 
+// `mock.module` replaces a module for the whole test run, so keep the real
+// exports and put them back once this file is done
+const actualDb = { ...(await import("db")) };
 mock.module("db", () => ({
+  ...actualDb,
   getDb: () => mockDb,
 }));
+afterAll(() => {
+  mock.module("db", () => actualDb);
+});
 
 // Must be imported AFTER mock.module
 const { gatePlugin } = await import("../plugins/builtin/gate");

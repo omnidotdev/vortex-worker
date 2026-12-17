@@ -53,8 +53,8 @@ const VORTEX_PUBLIC_URL =
 const VORTEX_CALLBACK_BASE_URL =
   process.env.VORTEX_CALLBACK_BASE_URL ?? "http://localhost:3000";
 // Platform (system) organization. Only its workflows may use the in-process
-// "native" code sandbox; any other org is downgraded to the isolated Worker
-// sandbox. Defaults to the seeded platform org so it works without extra config.
+// "native" code sandbox; any other org is downgraded to the WASM isolate.
+// Defaults to the seeded platform org so it works without extra config
 const VORTEX_PLATFORM_ORG_ID =
   process.env.VORTEX_PLATFORM_ORG_ID ?? "33880602-cf32-4d8d-8db3-a4a9994c5d45";
 // Internal hosts that platform-org workflows and subscriptions may reach past

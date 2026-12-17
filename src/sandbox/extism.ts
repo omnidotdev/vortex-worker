@@ -17,8 +17,6 @@
  * - No npm deps: unlike the MCP sandbox, can't install packages
  */
 
-import { resolve } from "node:path";
-
 import { getPluginHost } from "../plugins/host";
 import { PluginMemoryError, PluginTimeoutError } from "../plugins/interface";
 import {
@@ -26,7 +24,9 @@ import {
   SandboxMemoryError,
   SandboxOutputError,
   SandboxTimeoutError,
+  SandboxUnavailableError,
 } from "./runner";
+import { getEvaluatorWasmPath, getWasmSandboxStatus } from "./wasmAvailability";
 
 import type { PluginCallResult, PluginManifest } from "../plugins/types";
 import type { SandboxInput, SandboxResult } from "./runner";
@@ -35,17 +35,13 @@ const PLUGIN_ID = "vortex-quickjs-evaluator";
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
 
-/** Resolve path to the compiled evaluator WASM */
-const getWasmPath = (): string =>
-  resolve(import.meta.dir, "wasm", "evaluator.wasm");
-
 /** Build the plugin manifest for the evaluator */
 const buildEvaluatorManifest = (): PluginManifest => ({
   id: PLUGIN_ID,
   name: "QuickJS Evaluator",
   version: "1.0.0",
   description: "Sandboxed JavaScript evaluator using QuickJS-ng via Extism",
-  wasm: { path: getWasmPath() },
+  wasm: { path: getEvaluatorWasmPath() },
   functions: [
     {
       name: "run",
@@ -76,12 +72,19 @@ const buildEvaluatorManifest = (): PluginManifest => ({
  * @throws {SandboxMemoryError} If execution exceeds `limits.memoryMb`
  * @throws {SandboxOutputError} If output exceeds `limits.maxOutputBytes`
  * @throws {SandboxExecutionError} If the user code throws
+ * @throws {SandboxUnavailableError} If the isolate cannot start in this runtime
  */
 const runExtismSandbox = async (
   input: SandboxInput,
 ): Promise<SandboxResult> => {
   const { source, inputs, limits } = input;
   const maxOutputBytes = limits.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+
+  // An isolate that cannot start would otherwise hang until the timeout
+  const status = await getWasmSandboxStatus();
+  if (!status.available) {
+    throw new SandboxUnavailableError("wasm", status.reason);
+  }
 
   const host = getPluginHost();
   const manifest = buildEvaluatorManifest();

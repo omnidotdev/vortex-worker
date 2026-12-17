@@ -1,6 +1,20 @@
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, mock } from "bun:test";
 
 // -- Module mocks (must be before imports that use them) --
+
+// `mock.module` replaces a module for the whole test run, so keep the real
+// exports and put them back once this file is done. A schema left holding
+// only `outboxTable` broke later files that look up `workflowRunTable`
+const actualLogger = { ...(await import("lib/logger")) };
+const actualDb = { ...(await import("db")) };
+const actualSchema = { ...(await import("db/schema")) };
+const actualPublisher = { ...(await import("../publisher")) };
+afterAll(() => {
+  mock.module("lib/logger", () => actualLogger);
+  mock.module("db", () => actualDb);
+  mock.module("db/schema", () => actualSchema);
+  mock.module("../publisher", () => actualPublisher);
+});
 
 const mockPublish = mock(() => Promise.resolve({ id: "evt-1" }));
 
@@ -44,6 +58,7 @@ mock.module("db", () => ({
 }));
 
 mock.module("db/schema", () => ({
+  ...actualSchema,
   outboxTable: {
     publishedAt: "published_at",
     createdAt: "created_at",

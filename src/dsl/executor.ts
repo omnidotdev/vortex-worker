@@ -17,6 +17,7 @@ import {
 } from "lib/errors";
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
+import Sentry from "lib/sentry";
 import { executeConnectorAction } from "../connectors/executor";
 import { getDb } from "../db";
 import { redactError } from "../db/redact";
@@ -33,7 +34,11 @@ import {
 } from "../plugins";
 import { getPluginRegistry } from "../plugins/registry";
 import { runExtismSandbox } from "../sandbox/extism";
-import { resolveSandboxMode, runTrustedCode } from "../sandbox/runner";
+import {
+  SandboxUnavailableError,
+  resolveSandboxMode,
+  runTrustedCode,
+} from "../sandbox/runner";
 import { stateStore } from "../state";
 import { endSpan, startStepSpan } from "../tracing/propagation";
 import { registerCollect } from "./collect-state";
@@ -1673,6 +1678,39 @@ const executeLLM = async (
 };
 
 /**
+ * Log and alert on a code step whose sandbox cannot start, so the failure is
+ * loud rather than a run that quietly never does its work. One Sentry issue
+ * per sandbox and workflow, so every affected workflow shows up
+ */
+const reportSandboxUnavailable = (
+  err: SandboxUnavailableError,
+  step: CodeStep,
+  ctx: ExecutionContext,
+  requestedSandbox: string,
+): void => {
+  const details = {
+    workflowId: ctx.workflowId,
+    runId: ctx.runId,
+    organizationId: ctx.organizationId,
+    stepId: step.id,
+    requestedSandbox,
+    sandbox: err.sandbox,
+    reason: err.reason,
+  };
+  logger.error("Code step failed: sandbox unavailable", details);
+  Sentry.captureMessage("Code step sandbox unavailable", {
+    level: "error",
+    fingerprint: ["code-sandbox-unavailable", err.sandbox, ctx.workflowId],
+    tags: {
+      sandbox: err.sandbox,
+      requestedSandbox,
+      workflowId: ctx.workflowId,
+    },
+    extra: details,
+  });
+};
+
+/**
  * Execute a Code step.
  *
  * The requested sandbox is resolved through {@link resolveSandboxMode}, which
@@ -1687,7 +1725,7 @@ const executeCode = async (
 ): Promise<unknown> => {
   const { code } = step;
   // Apply the trust gate: "native" (in-process) is honored only for
-  // platform-org workflows; everything else is downgraded to the Worker sandbox.
+  // platform-org workflows; everything else is downgraded to the WASM isolate
   const sandbox = resolveSandboxMode(
     code.sandbox ?? "mcp",
     ctx.organizationId,
@@ -1740,6 +1778,11 @@ const executeCode = async (
       source: code.source,
       inputs: inputData,
       limits: { memoryMb, timeoutMs },
+    }).catch((err) => {
+      if (err instanceof SandboxUnavailableError) {
+        reportSandboxUnavailable(err, step, ctx, code.sandbox ?? "mcp");
+      }
+      throw err;
     });
 
     // Map outputs to context variables

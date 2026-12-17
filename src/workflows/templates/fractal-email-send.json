@@ -32,7 +32,7 @@
       "name": "Resolve Workspace Members",
       "position": { "x": 0, "y": 100 },
       "code": {
-        "sandbox": "worker",
+        "sandbox": "native",
         "inputs": {
           "owner": "{{ steps['trigger'].output.event.data.owner }}",
           "gatekeeperApiUrl": "{{ env.AUTH_API_URL }}",
@@ -48,7 +48,7 @@
       "name": "Send Notification Emails",
       "position": { "x": 0, "y": 200 },
       "code": {
-        "sandbox": "worker",
+        "sandbox": "native",
         "inputs": {
           "recipients": "{{ steps['resolve-members'].output.recipients }}",
           "eventType": "{{ steps['trigger'].output.event.type }}",
