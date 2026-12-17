@@ -17,6 +17,8 @@
  * mode for untrusted orgs; it downgrades to the WASM isolate instead.
  */
 
+import { ConfigError } from "../lib/errors";
+
 /** Input for a sandboxed code run */
 type SandboxInput = {
   /** JavaScript source code to execute */
@@ -84,6 +86,28 @@ class SandboxExecutionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "SandboxExecutionError";
+  }
+}
+
+/**
+ * Error thrown when a code step's sandbox cannot start in this runtime.
+ * A retry fails the same way, so it is a non-retryable config error. The
+ * message stays plain because it lands in the workflow's run history; the
+ * runtime's own reason is logged and alerted on separately
+ */
+class SandboxUnavailableError extends ConfigError {
+  readonly sandbox: SandboxMode;
+  /** Why the runtime could not start it (for logs and alerts only) */
+  readonly reason: string | undefined;
+
+  constructor(sandbox: SandboxMode, reason?: string) {
+    super(
+      `Code step could not run: the "${sandbox}" code sandbox is unavailable`,
+      { sandbox },
+    );
+    this.name = "SandboxUnavailableError";
+    this.sandbox = sandbox;
+    this.reason = reason;
   }
 }
 
@@ -188,6 +212,7 @@ export {
   SandboxMemoryError,
   SandboxOutputError,
   SandboxTimeoutError,
+  SandboxUnavailableError,
   resolveSandboxMode,
   runTrustedCode,
 };
