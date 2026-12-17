@@ -1,4 +1,12 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  describe,
+  expect,
+  it,
+  mock,
+  spyOn,
+} from "bun:test";
 
 import { withRetry } from "./dlq";
 
@@ -10,6 +18,12 @@ const sleepSpy = spyOn(Bun, "sleep").mockResolvedValue(undefined);
 
 afterEach(() => {
   sleepSpy.mockClear();
+});
+
+// The spy replaces Bun.sleep process-wide, which breaks later files that time
+// real delays
+afterAll(() => {
+  sleepSpy.mockRestore();
 });
 
 describe("withRetry", () => {

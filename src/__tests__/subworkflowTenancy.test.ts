@@ -33,6 +33,7 @@ mock.module("drizzle-orm", () => ({
 }));
 afterAll(() => {
   mock.module("drizzle-orm", () => drizzle);
+  mock.module("db", () => actualDb);
 });
 
 const whereClauses: Predicate[] = [];
@@ -47,7 +48,9 @@ const fakeDb = {
   }),
 };
 
+const actualDb = { ...(await import("db")) };
 mock.module("db", () => ({
+  ...actualDb,
   getDb: () => fakeDb,
   getPgPool: () => {
     throw new Error("no database in tests");
