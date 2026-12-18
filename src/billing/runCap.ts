@@ -42,6 +42,7 @@ const APP_ID = "vortex";
  * the Vortex tiers in omni-api `planConfigs.ts` (the SSOT) and vortex-api
  */
 const DEFAULT_LIMITS: DefaultLimits = {
+  // catalog-snapshot: vortex max_executions_per_month (omni-api planConfigs.ts)
   [MAX_EXECUTIONS_KEY]: { free: 2500, pro: 50_000, team: 250_000 },
 };
 
