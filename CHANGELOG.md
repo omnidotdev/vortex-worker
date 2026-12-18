@@ -1,5 +1,25 @@
 # @omnidotdev/vortex-worker
 
+## 0.3.0
+
+### Minor Changes
+
+- [#96](https://github.com/omnidotdev/vortex-worker/pull/96) [`e8722c9`](https://github.com/omnidotdev/vortex-worker/commit/e8722c937690c64695e9d2e4a5682390676d23f6) Thanks [@coopbri](https://github.com/coopbri)! - Email steps accept a `fallbackFrom` sender. When Herald refuses the step's sender address, for example because its domain is not verified yet, the email is sent once more from the fallback sender instead of failing.
+
+- [#93](https://github.com/omnidotdev/vortex-worker/pull/93) [`ba4c319`](https://github.com/omnidotdev/vortex-worker/commit/ba4c319d8e4b2c8497da9c3a5ada122c8acd4aa0) Thanks [@coopbri](https://github.com/coopbri)! - Email steps accept a `replyTo` address, so replies to a workflow email can go to a different inbox than the sender.
+
+- [#94](https://github.com/omnidotdev/vortex-worker/pull/94) [`0a4036f`](https://github.com/omnidotdev/vortex-worker/commit/0a4036f10939bec0c82ee335bfad90167ccff0a3) Thanks [@coopbri](https://github.com/coopbri)! - HTML email steps now escape every template value they insert into the body, so data from an event shows as text instead of being read as HTML; a step whose body is complete HTML it built itself opts out with `trustedHtml: true`. Email subjects are kept to one line, and an address containing a line break is refused.
+
+### Patch Changes
+
+- [#90](https://github.com/omnidotdev/vortex-worker/pull/90) [`6396e9b`](https://github.com/omnidotdev/vortex-worker/commit/6396e9bc5d0f11bd93444fcd5660a130efdd218a) Thanks [@coopbri](https://github.com/coopbri)! - Platform system workflows can now read `BIFROST_API_URL` and `BIFROST_JOBS_KEY`, so a scheduled workflow can call Bifrost's job endpoints (the staff reminder digest).
+
+- [#95](https://github.com/omnidotdev/vortex-worker/pull/95) [`31633e1`](https://github.com/omnidotdev/vortex-worker/commit/31633e1c46e5aa08765278c825a2d65ab676aed5) Thanks [@coopbri](https://github.com/coopbri)! - A code step whose sandbox cannot start now fails right away with a clear error instead of running until its timeout.
+
+- [#92](https://github.com/omnidotdev/vortex-worker/pull/92) [`52be651`](https://github.com/omnidotdev/vortex-worker/commit/52be6519f0b204a0fa75319982e8842dfea73086) Thanks [@coopbri](https://github.com/coopbri)! - `INTERNAL_API_SECRET` can be rotated without refused event pushes: set the optional `INTERNAL_API_SECRET_PREVIOUS` to the value being retired and the worker accepts both until you unset it.
+
+- [#92](https://github.com/omnidotdev/vortex-worker/pull/92) [`52be651`](https://github.com/omnidotdev/vortex-worker/commit/52be6519f0b204a0fa75319982e8842dfea73086) Thanks [@coopbri](https://github.com/coopbri)! - Run history no longer stores credentials. A failed run or step stores its error with Authorization values, auth tokens, and any value of a worker secret redacted, and step results redact a worker secret even under a plain input name. A step of an unknown type now fails with `Unknown step type "<type>" in step "<id>"` instead of an error that repeated the whole step.
+
 ## 0.2.0
 
 ### Minor Changes
