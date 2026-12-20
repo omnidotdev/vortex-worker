@@ -189,6 +189,11 @@ async function parkRun(
   );
   if (!parked) {
     await takeCheckpoint(dbRunId, outcome.stepId);
+    await closeCollectStep(
+      dbRunId,
+      outcome.stepId,
+      new Error("The run stopped before this step could wait for events"),
+    );
     return false;
   }
 
@@ -206,10 +211,33 @@ async function parkRun(
   } catch (err) {
     // The run fails, so its saved state is of no use
     await takeCheckpoint(dbRunId, outcome.stepId).catch(() => null);
+    await closeCollectStep(dbRunId, outcome.stepId, err, organizationId);
     throw err;
   }
 
   return true;
+}
+
+/**
+ * Fail a collect step's log when its run stops without the step finishing,
+ * so the step does not show as running forever. A DB failure is logged, not
+ * thrown, so it never masks why the run stopped
+ */
+async function closeCollectStep(
+  dbRunId: string,
+  stepId: string,
+  error: unknown,
+  organizationId?: string,
+): Promise<void> {
+  try {
+    await logStepFailed(dbRunId, stepId, error, organizationId);
+  } catch (e) {
+    logger.warn("Failed to close the collect step log", {
+      runId: dbRunId,
+      stepId,
+      error: e,
+    });
+  }
 }
 
 /**
@@ -265,14 +293,21 @@ async function continueRun({
       };
     }
 
-    // Mark run as complete
-    await markRunComplete(dbRunId, execCtx.stepResults, organizationId);
-    runLogger.info("Workflow execution completed", {
-      completedSteps: Object.keys(execCtx.stepResults).length,
-    });
+    // Mark run as complete, unless it was cancelled meanwhile
+    const completed = await markRunComplete(
+      dbRunId,
+      execCtx.stepResults,
+      organizationId,
+    );
+    runLogger.info(
+      completed
+        ? "Workflow execution completed"
+        : "Workflow finished after its run was cancelled, keeping it cancelled",
+      { completedSteps: Object.keys(execCtx.stepResults).length },
+    );
 
     // Publish vortex.workflow.completed event (best-effort)
-    if (organizationId) {
+    if (organizationId && completed) {
       publish({
         type: "vortex.workflow.completed",
         source: "vortex-worker",
@@ -300,14 +335,15 @@ async function continueRun({
   } catch (error) {
     redactError(error);
 
-    // Mark run as failed
-    await markRunFailed(dbRunId, error, organizationId);
+    // Mark run as failed, unless it was cancelled meanwhile
+    const failed = await markRunFailed(dbRunId, error, organizationId);
     runLogger.error("Workflow execution failed", {
       error: error instanceof Error ? error.message : String(error),
+      ...(failed ? {} : { keptStatus: "run was cancelled meanwhile" }),
     });
 
     // Publish vortex.workflow.failed event (best-effort)
-    if (organizationId) {
+    if (organizationId && failed) {
       publish({
         type: "vortex.workflow.failed",
         source: "vortex-worker",
@@ -365,6 +401,8 @@ async function resumeCollectRun(
         failRun: async (claimed) => {
           redactError(claimed);
           await markRunFailed(runId, claimed, organizationId);
+          // The collect step stopped waiting but the run cannot continue
+          await closeCollectStep(runId, resume.stepId, claimed, organizationId);
         },
         scheduleRetry: (retry) => scheduleCollectRetry(retry),
         log: (message) => runLogger.warn(message),

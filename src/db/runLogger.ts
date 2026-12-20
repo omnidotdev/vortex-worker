@@ -188,14 +188,102 @@ export async function logStepSkipped(
 }
 
 /**
- * Idempotency key for the compute time of one stretch of a run, from
- * `startedAt` until it parks, completes, or fails. A run that parks and then
- * fails before it waits (its collect could not register) reports the same
- * stretch twice; the shared key bills it once. A resumed run restarts its
- * clock, so each stretch has its own key
+ * Idempotency key for the compute time of one stretch of a run, from when it
+ * started or resumed until it parks, completes, or fails. A run that parks and
+ * then fails before it waits (its collect could not register) reports the same
+ * stretch twice; the shared key bills it once. Each resumed stretch starts at
+ * its resume time, so it has its own key
  */
-export const computeUsageKey = (runId: string, startedAt: Date): string =>
-  `compute-${runId}-${startedAt.getTime()}`;
+export const computeUsageKey = (runId: string, stretchStart: Date): string =>
+  `compute-${runId}-${stretchStart.getTime()}`;
+
+/** The columns that say when a run's current stretch began */
+export type RunStretch = {
+  startedAt: Date | null;
+  waitingStepId: string | null;
+  waitingUntil: Date | null;
+};
+
+/**
+ * When the current stretch of a run began. `startedAt` stays the run's first
+ * start. A resume records when the wait ended in `waitingUntil` and clears
+ * `waitingStepId`, so a resumed run's stretch starts there. A run still
+ * waiting (or failing while it parks) is in the stretch it parked from
+ */
+export const stretchStartedAt = (run: RunStretch): Date | null =>
+  run.waitingStepId === null && run.waitingUntil !== null
+    ? run.waitingUntil
+    : run.startedAt;
+
+/**
+ * Statuses a run can still move on from. A cancelled, failed, or completed
+ * run keeps its status, so a cancel that lands while the worker is still
+ * running steps is not overwritten when the worker finishes
+ */
+const ACTIVE_RUN_STATUSES: RunStatus[] = ["running", "waiting"];
+
+/**
+ * Update a run only while it is in one of `from`, and return its stretch
+ * columns as they were before the update, or null when the run is no longer
+ * in `from`. The row is locked between the read and the update, so a
+ * concurrent cancel either lands first (and this does nothing) or waits
+ */
+async function updateRunFrom(
+  runId: string,
+  from: RunStatus[],
+  values: Partial<typeof workflowRunTable.$inferInsert>,
+): Promise<RunStretch | null> {
+  const db = getDb();
+
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select({
+        startedAt: workflowRunTable.startedAt,
+        waitingStepId: workflowRunTable.waitingStepId,
+        waitingUntil: workflowRunTable.waitingUntil,
+      })
+      .from(workflowRunTable)
+      .where(
+        and(
+          eq(workflowRunTable.id, runId),
+          inArray(workflowRunTable.status, from),
+        ),
+      )
+      .for("update");
+
+    if (!run) return null;
+
+    await tx
+      .update(workflowRunTable)
+      .set(values)
+      .where(eq(workflowRunTable.id, runId));
+
+    return run;
+  });
+}
+
+/** Bill the compute time of the stretch that just ended */
+function recordStretchCompute(
+  runId: string,
+  run: RunStretch,
+  organizationId?: string,
+): void {
+  if (!organizationId) return;
+
+  const stretchStart = stretchStartedAt(run);
+  if (!stretchStart) {
+    logger.warn("Cannot record compute_ms: run missing startedAt", { runId });
+    return;
+  }
+
+  void recordUsage(
+    "organization",
+    organizationId,
+    "compute_ms",
+    Date.now() - stretchStart.getTime(),
+    computeUsageKey(runId, stretchStart),
+  );
+}
 
 /** The collect step a parked run waits on, and its deadline */
 export type RunWait = {
@@ -216,34 +304,15 @@ export async function markRunWaiting(
   wait: RunWait,
   organizationId?: string,
 ): Promise<boolean> {
-  const db = getDb();
-
-  const [run] = await db
-    .update(workflowRunTable)
-    .set({
-      status: "waiting" as RunStatus,
-      waitingStepId: wait.stepId,
-      waitingUntil: new Date(wait.deadline),
-    })
-    .where(
-      and(
-        eq(workflowRunTable.id, runId),
-        eq(workflowRunTable.status, "running"),
-      ),
-    )
-    .returning({ startedAt: workflowRunTable.startedAt });
+  const run = await updateRunFrom(runId, ["running"], {
+    status: "waiting" as RunStatus,
+    waitingStepId: wait.stepId,
+    waitingUntil: new Date(wait.deadline),
+  });
 
   if (!run) return false;
 
-  if (organizationId && run.startedAt) {
-    void recordUsage(
-      "organization",
-      organizationId,
-      "compute_ms",
-      Date.now() - run.startedAt.getTime(),
-      computeUsageKey(runId, run.startedAt),
-    );
-  }
+  recordStretchCompute(runId, run, organizationId);
 
   return true;
 }
@@ -251,10 +320,11 @@ export async function markRunWaiting(
 /**
  * Move a run waiting on `stepId` back to running, at most once. Only a run of
  * `organizationId`'s workflows can be claimed, so a resume from another
- * organization takes nothing. Restarts its clock, so the run's compute time
- * and the stale run reaper count only the resumed part. Returns null when the
- * run is not waiting there (cancelled, failed, already resumed, or waiting on
- * another step)
+ * organization takes nothing. `startedAt` keeps the run's first start; the
+ * resume time goes in `waitingUntil` (when the wait ended), which the run's
+ * compute time and the stale run reaper count the resumed stretch from.
+ * Returns null when the run is not waiting there (cancelled, failed, already
+ * resumed, or waiting on another step)
  */
 export async function claimWaitingRun(
   runId: string,
@@ -266,9 +336,8 @@ export async function claimWaitingRun(
     .update(workflowRunTable)
     .set({
       status: "running" as RunStatus,
-      startedAt: new Date(),
       waitingStepId: null,
-      waitingUntil: null,
+      waitingUntil: new Date(),
     })
     .where(
       and(
@@ -290,92 +359,54 @@ export async function claimWaitingRun(
 }
 
 /**
- * Mark a workflow run as completed successfully.
+ * Mark a running or waiting run as completed. Returns false when the run
+ * already left those statuses (it was cancelled or failed meanwhile), which
+ * it then keeps
  */
 export async function markRunComplete(
   runId: string,
   output?: unknown,
   organizationId?: string,
-): Promise<void> {
-  const db = getDb();
+): Promise<boolean> {
+  const run = await updateRunFrom(runId, ACTIVE_RUN_STATUSES, {
+    status: "completed" as RunStatus,
+    output: redactSensitive(output),
+    completedAt: new Date(),
+  });
 
-  await db
-    .update(workflowRunTable)
-    .set({
-      status: "completed" as RunStatus,
-      output: redactSensitive(output),
-      completedAt: new Date(),
-    })
-    .where(eq(workflowRunTable.id, runId));
+  if (!run) return false;
 
-  if (organizationId) {
-    const [run] = await db
-      .select({ startedAt: workflowRunTable.startedAt })
-      .from(workflowRunTable)
-      .where(eq(workflowRunTable.id, runId));
+  recordStretchCompute(runId, run, organizationId);
 
-    if (run?.startedAt) {
-      const durationMs = Date.now() - run.startedAt.getTime();
-      void recordUsage(
-        "organization",
-        organizationId,
-        "compute_ms",
-        durationMs,
-        computeUsageKey(runId, run.startedAt),
-      );
-    } else {
-      logger.warn("Cannot record compute_ms: run missing startedAt", {
-        runId,
-      });
-    }
-  }
+  return true;
 }
 
 /**
- * Mark a workflow run as failed.
+ * Mark a running or waiting run as failed. Returns false when the run already
+ * left those statuses (it was cancelled or completed meanwhile), which it
+ * then keeps
  */
 export async function markRunFailed(
   runId: string,
   error: Error | unknown,
   organizationId?: string,
-): Promise<void> {
-  const db = getDb();
-
+): Promise<boolean> {
   // Never store a credential: a failing step's error can embed its config
   const errorMessage = formatStoredError(error);
 
-  await db
-    .update(workflowRunTable)
-    .set({
-      status: "failed" as RunStatus,
-      error: errorMessage,
-      completedAt: new Date(),
-      waitingStepId: null,
-      waitingUntil: null,
-    })
-    .where(eq(workflowRunTable.id, runId));
+  const run = await updateRunFrom(runId, ACTIVE_RUN_STATUSES, {
+    status: "failed" as RunStatus,
+    error: errorMessage,
+    completedAt: new Date(),
+    waitingStepId: null,
+    waitingUntil: null,
+  });
 
-  if (organizationId) {
-    const [run] = await db
-      .select({ startedAt: workflowRunTable.startedAt })
-      .from(workflowRunTable)
-      .where(eq(workflowRunTable.id, runId));
+  if (!run) return false;
 
-    if (run?.startedAt) {
-      const durationMs = Date.now() - run.startedAt.getTime();
-      void recordUsage(
-        "organization",
-        organizationId,
-        "compute_ms",
-        durationMs,
-        computeUsageKey(runId, run.startedAt),
-      );
-    } else {
-      logger.warn("Cannot record compute_ms: run missing startedAt", {
-        runId,
-      });
-    }
-  }
+  recordStretchCompute(runId, run, organizationId);
+
+  return true;
 }
 
 /**

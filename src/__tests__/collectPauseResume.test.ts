@@ -12,7 +12,7 @@ import { join } from "node:path";
 import Redis from "iovalkey";
 
 import { ValidationError } from "lib/errors";
-import { computeUsageKey } from "../db/runLogger";
+import { computeUsageKey, stretchStartedAt } from "../db/runLogger";
 import {
   claimDueCollectTimeouts,
   removeCollectTimeout,
@@ -811,19 +811,83 @@ describe("compute billing", () => {
     ).not.toBe(computeUsageKey("run-1", startedAt));
   });
 
-  it("bills parking, completing, and failing a stretch under the same key", () => {
-    const source = readFileSync(
-      join(import.meta.dirname, "../db/runLogger.ts"),
-      "utf-8",
-    );
+  it("times a resumed stretch from when its wait ended", () => {
+    const startedAt = new Date("2026-12-20T12:00:00Z");
+    const resumedAt = new Date("2026-12-20T14:00:00Z");
 
+    // Never parked, or parked and still waiting: the stretch it parked from
+    expect(
+      stretchStartedAt({ startedAt, waitingStepId: null, waitingUntil: null }),
+    ).toBe(startedAt);
+    expect(
+      stretchStartedAt({
+        startedAt,
+        waitingStepId: "wait-for-payment",
+        waitingUntil: new Date("2026-12-20T12:05:00Z"),
+      }),
+    ).toBe(startedAt);
+
+    // Resumed: the wait ended at the resume
+    expect(
+      stretchStartedAt({
+        startedAt,
+        waitingStepId: null,
+        waitingUntil: resumedAt,
+      }),
+    ).toBe(resumedAt);
+  });
+
+  const runLoggerSource = readFileSync(
+    join(import.meta.dirname, "../db/runLogger.ts"),
+    "utf-8",
+  );
+  const functionBody = (fn: string) =>
+    runLoggerSource
+      .split(`export async function ${fn}(`)[1]
+      ?.split("\nexport ")[0];
+
+  it("bills parking, completing, and failing a stretch under the same key", () => {
     for (const fn of ["markRunWaiting", "markRunComplete", "markRunFailed"]) {
-      const body = source
+      expect(functionBody(fn)).toContain(
+        "recordStretchCompute(runId, run, organizationId)",
+      );
+    }
+    expect(runLoggerSource).toContain("computeUsageKey(runId, stretchStart)");
+    expect(runLoggerSource).not.toContain("`compute-${runId}`");
+  });
+
+  it("keeps a resumed run's first start", () => {
+    const claim = functionBody("claimWaitingRun");
+    expect(claim).not.toContain("startedAt:");
+    expect(claim).toContain("waitingUntil: new Date()");
+  });
+});
+
+describe("a finished run keeps a cancel that landed first", () => {
+  const runLoggerSource = readFileSync(
+    join(import.meta.dirname, "../db/runLogger.ts"),
+    "utf-8",
+  );
+
+  it("completes or fails only a running or waiting run", () => {
+    expect(runLoggerSource).toContain(
+      'const ACTIVE_RUN_STATUSES: RunStatus[] = ["running", "waiting"];',
+    );
+    for (const fn of ["markRunComplete", "markRunFailed"]) {
+      const body = runLoggerSource
         .split(`export async function ${fn}(`)[1]
         ?.split("\nexport ")[0];
-      expect(body).toContain("computeUsageKey(runId, run.startedAt)");
+      expect(body).toContain("updateRunFrom(runId, ACTIVE_RUN_STATUSES,");
     }
-    expect(source).not.toContain("`compute-${runId}`");
+  });
+
+  it("closes the collect step's log when a claimed resume fails", () => {
+    const workflowSource = readFileSync(
+      join(import.meta.dirname, "../workflows/dsl.workflow.ts"),
+      "utf-8",
+    );
+    const failRun = workflowSource.split("failRun: async (claimed) => {")[1];
+    expect(failRun?.split("},")[0]).toContain("closeCollectStep(");
   });
 });
 
