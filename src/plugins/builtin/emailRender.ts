@@ -4,6 +4,8 @@
  * Renders transactional email templates via the Auth API render endpoint.
  */
 
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
+
 import type { PluginCallResult, PluginContext } from "../types";
 import type { BuiltinPlugin } from "./types";
 
@@ -20,9 +22,23 @@ type EmailRenderInput = {
  */
 const renderEmail = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
+
+  // The render secret is the worker's own, so only platform-org system
+  // workflows may use it, however the handler is reached
+  if (
+    !context?.organizationId ||
+    !VORTEX_PLATFORM_ORG_ID ||
+    context.organizationId !== VORTEX_PLATFORM_ORG_ID
+  ) {
+    return {
+      success: false,
+      error: "Built-in plugin not available: builtin:emailRender",
+      durationMs: performance.now() - startTime,
+    };
+  }
 
   try {
     const { templateId, templateData } = inputs as unknown as EmailRenderInput;
