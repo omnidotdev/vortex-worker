@@ -460,6 +460,8 @@ export const eventSchemaTable = pgTable("event_schema", {
   previousVersionId: uuid("previous_version_id"),
   /** JSONata expression for migrating data between versions */
   migrationTransform: text("migration_transform"),
+  /** IDP organization ID that owns this schema */
+  organizationId: text("organization_id").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true })
     .defaultNow()
     .notNull(),

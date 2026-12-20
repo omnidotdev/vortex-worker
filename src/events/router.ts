@@ -494,9 +494,15 @@ async function dispatchEvent(
   let eventData = event.data;
 
   if (eventSchemaName) {
-    // Fetch all versions of this schema for validation and migration
+    // Fetch all versions of this schema for validation and migration. Only
+    // the event's own organization's schemas apply: the name comes from the
+    // publisher, and another organization's schema of the same name must not
+    // reject, rewrite or migrate this organization's events
     const allVersions = await db.query.eventSchemaTable.findMany({
-      where: eq(eventSchemaTable.name, eventSchemaName),
+      where: and(
+        eq(eventSchemaTable.name, eventSchemaName),
+        eq(eventSchemaTable.organizationId, event.organizationId),
+      ),
     });
 
     // Find the version matching the event (or latest if unversioned)
@@ -650,14 +656,25 @@ async function dispatchEvent(
       transformedData = eventData;
     }
 
+    // The rule's workflow must belong to the event's organization (the rules
+    // were loaded for it). A rule that points across organizations never
+    // dispatches, whether or not the database still holds such a link
     const workflow = await db.query.workflowTable.findFirst({
       where: and(
         eq(workflowTable.id, rule.workflowId),
+        eq(workflowTable.organizationId, event.organizationId),
         eq(workflowTable.isActive, true),
       ),
     });
 
     if (!workflow) continue;
+    if (workflow.organizationId !== event.organizationId) {
+      logger.warn("Routing rule points at another organization's workflow", {
+        ruleId: rule.id,
+        workflowId: rule.workflowId,
+      });
+      continue;
+    }
 
     // Route through batch accumulator when rule has batch config. Exempt from
     // the durable-routing guarantee: the buffered event is marked processed
@@ -683,13 +700,17 @@ async function dispatchEvent(
             parsed.data,
             async (events, meta) => {
               try {
-                // Re-fetch workflow at flush time to avoid stale closures
-                const currentWorkflow = await db.query.workflowTable.findFirst({
+                // Re-fetch workflow at flush time to avoid stale closures,
+                // still within the organization the batch was routed for
+                const found = await db.query.workflowTable.findFirst({
                   where: and(
                     eq(workflowTable.id, workflowId),
+                    eq(workflowTable.organizationId, organizationId),
                     eq(workflowTable.isActive, true),
                   ),
                 });
+                const currentWorkflow =
+                  found?.organizationId === organizationId ? found : undefined;
 
                 if (!currentWorkflow) {
                   logger.warn(

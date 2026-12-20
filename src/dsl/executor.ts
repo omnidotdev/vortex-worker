@@ -5249,6 +5249,7 @@ async function executeCollect(
 
   await registerCollect({
     workflowRunId: ctx.runId,
+    organizationId: ctx.organizationId,
     stepId: step.id,
     events: collect.events.map((e) => ({
       name: e.name,
