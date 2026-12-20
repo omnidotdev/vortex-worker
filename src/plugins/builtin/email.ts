@@ -73,6 +73,19 @@ const getProvider = (): NotificationProvider => {
 export const TENANT_EMAIL_UNAVAILABLE =
   "Email from workflows sends from your workspace's own verified sending domain in Herald, which is not available right now";
 
+/**
+ * Statuses Herald answers for a message that left Herald: just queued or
+ * scheduled, or a replay of one an earlier attempt already sent. Anything else,
+ * such as a replayed `failed` message from a Herald outage, is not a send
+ */
+const SENT_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "scheduled",
+  "delivered",
+  "bounced",
+  "complained",
+]);
+
 /** How long one call to Herald's workspace route may take */
 const WORKSPACE_SEND_TIMEOUT_MS = 15_000;
 
@@ -164,12 +177,21 @@ const sendAsWorkspace = async (
 
     const answer = (await response.json().catch(() => ({}))) as {
       id?: string | null;
+      status?: string;
       error?: string;
     };
     if (!response.ok)
       return {
         success: false,
         error: `Herald responded ${response.status}${answer.error ? `: ${answer.error}` : ""}`,
+      };
+
+    // A 200 only means Herald answered: a replayed message that never went out
+    // (`failed`) or an answer with no status is a failed send, never a success
+    if (!answer.status || !SENT_STATUSES.has(answer.status))
+      return {
+        success: false,
+        error: `Herald did not send the message (status ${answer.status ?? "missing"})`,
       };
 
     messageId = answer.id ?? undefined;
@@ -196,6 +218,8 @@ type EmailSendInput = {
   from?: string;
   /** Reply-to address */
   replyTo?: string;
+  /** Files to attach; not supported, so a step that sets any fails */
+  attachments?: unknown[];
 };
 
 /**
@@ -231,6 +255,7 @@ const sendEmail = async (
       contentType = "text",
       from,
       replyTo,
+      attachments,
     } = inputs as unknown as EmailSendInput;
 
     // A line break in a header-bound value could start a new header (e.g. a
@@ -246,10 +271,20 @@ const sendEmail = async (
       };
     }
 
-    if (!to) {
+    if (!to || (Array.isArray(to) && to.length === 0)) {
       return {
         success: false,
         error: "Recipient (to) is required",
+        durationMs: performance.now() - startTime,
+      };
+    }
+
+    // Attachments are never sent, so a step with any fails rather than send
+    // the email without them
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      return {
+        success: false,
+        error: "Email steps cannot send attachments",
         durationMs: performance.now() - startTime,
       };
     }

@@ -326,6 +326,51 @@ describe("tenant workflow email sent as the workspace", () => {
     expect(calls.every((call) => call.url === workspaceUrl)).toBe(true);
   });
 
+  it("fails the step when a retry replays a message Herald never sent", async () => {
+    // a Herald outage stores the message as failed; the step's retry replays
+    // it under the same idempotency key with a 200
+    replies = [
+      {
+        status: 502,
+        body: { code: "engine_unavailable", error: "Mail engine unavailable" },
+      },
+      { status: 200, body: { id: "m1", status: "failed" } },
+    ];
+
+    for (let attempt = 0; attempt < 2; attempt++)
+      await expect(runStep(emailStep, TENANT_ORG)).rejects.toThrow(
+        "Email send failed",
+      );
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.body.idempotencyKey).toBe(calls[0]?.body.idempotencyKey);
+  });
+
+  it("treats a replay of a message that went out as sent", async () => {
+    replies = [{ status: 200, body: { id: "m1", status: "delivered" } }];
+
+    await runStep(emailStep, TENANT_ORG);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("fails clearly with no recipients or with attachments", async () => {
+    for (const inputs of [
+      { ...sendInputs, to: [] },
+      {
+        ...sendInputs,
+        attachments: [{ filename: "a.pdf", content: "AA==" }],
+      },
+    ]) {
+      const result = await executeBuiltinAction(
+        "builtin:email",
+        "send",
+        inputs,
+        pluginContext(TENANT_ORG),
+      );
+      expect(result.success).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it("fails the step with Herald's reason when it refuses the send", async () => {
     replies = [
       {
