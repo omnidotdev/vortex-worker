@@ -196,6 +196,12 @@ export function optionalEnvWarnings(
   // suppressions only
   if (!env.VORTEX_API_KEY)
     warnings.push("VORTEX_API_KEY not set, email suppression check disabled");
+  // The key for Herald's per-workspace send route; without it email steps in
+  // any workspace but the platform workspace fail closed
+  if (!env.HERALD_WORKFLOW_EMAIL_KEY)
+    warnings.push(
+      "HERALD_WORKFLOW_EMAIL_KEY not set, workspace email from workflows disabled",
+    );
   // vortex-api seals subscription target URLs with this key; without it a
   // sealed target cannot be opened and its deliveries fail (class `target`)
   if (!env.ENCRYPTION_KEY)

@@ -22,6 +22,7 @@ const configured = {
   CHRONICLE_API_URL: "https://chronicle.test",
   VORTEX_API_KEY: "lookup-key",
   ENCRYPTION_KEY: "key",
+  HERALD_WORKFLOW_EMAIL_KEY: "workflow-email-key",
 };
 
 describe("optionalEnvWarnings", () => {
@@ -31,6 +32,14 @@ describe("optionalEnvWarnings", () => {
         optionalEnvWarnings({ ...configured, VORTEX_API_KEY: key }),
       ).toEqual([SUPPRESSION_WARNING]);
     }
+  });
+
+  test("warns that workspace email is off without HERALD_WORKFLOW_EMAIL_KEY", () => {
+    expect(
+      optionalEnvWarnings({ ...configured, HERALD_WORKFLOW_EMAIL_KEY: "" }),
+    ).toEqual([
+      "HERALD_WORKFLOW_EMAIL_KEY not set, workspace email from workflows disabled",
+    ]);
   });
 
   test("warns about nothing once every optional integration is set", () => {
