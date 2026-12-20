@@ -77,6 +77,7 @@ export { xmlPlugin } from "./xml";
 export { zipPlugin } from "./zip";
 
 import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
+import { isPlatformOrg } from "lib/platformOrg";
 import { createProviderKeyResolver } from "../../integrations/providerKeys";
 import { agentPlugin } from "./agent";
 import { aggregatePlugin } from "./aggregate";
@@ -271,7 +272,7 @@ export const isPluginAllowedForOrg = (
   platformOrgId: string | undefined = VORTEX_PLATFORM_ORG_ID,
 ): boolean =>
   !PLATFORM_ONLY_BUILTIN_PLUGINS.has(pluginId) ||
-  (!!organizationId && !!platformOrgId && organizationId === platformOrgId);
+  isPlatformOrg(organizationId, platformOrgId);
 
 /**
  * Execute a built-in plugin action. A platform-only plugin is refused for any

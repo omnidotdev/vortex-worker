@@ -4,6 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
 import { emailPlugin } from "./email";
 
 const ORIGINAL_ENV = {
@@ -15,8 +16,18 @@ const ORIGINAL_ENV = {
 
 const ORIGINAL_FETCH = globalThis.fetch;
 
+// The platform org, the only org the worker's own Herald key sends for
+const PLATFORM_CONTEXT = {
+  workflowId: "wf",
+  runId: "run",
+  stepId: "send",
+  organizationId: VORTEX_PLATFORM_ORG_ID,
+  config: {},
+  secrets: {},
+};
+
 const send = (inputs: Record<string, unknown>) =>
-  emailPlugin.actions.send.handler(inputs);
+  emailPlugin.actions.send.handler(inputs, PLATFORM_CONTEXT);
 
 afterEach(() => {
   globalThis.fetch = ORIGINAL_FETCH;
