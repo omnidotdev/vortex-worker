@@ -17,6 +17,7 @@
  */
 
 import { cacheClient } from "lib/cache/client";
+import { ValidationError } from "lib/errors";
 import logger from "lib/logger";
 
 import type { Redis } from "iovalkey";
@@ -74,7 +75,10 @@ type CollectCache = Pick<Redis, "eval" | "sadd" | "smembers">;
 const ACTIVE_KEYS_KEY = "vortex:collect-index:key-paths";
 
 /**
- * Build the cache key for one organization's collects on a correlation value
+ * Build the cache key for one organization's collects on a correlation value.
+ *
+ * Throws a `URIError` when either part holds a lone surrogate, which
+ * `encodeURIComponent` cannot encode
  */
 export function collectKey(
   organizationId: string,
@@ -109,20 +113,33 @@ export async function registerCollect(
   pending: PendingCollect,
   cache: CollectCache | null = cacheClient,
 ): Promise<void> {
+  // Without an organization no event could ever complete or time out the
+  // collect, so fail the step instead of leaving the run waiting forever
+  if (!pending.organizationId) {
+    throw new ValidationError(
+      "Collect step has no organization, so no event can complete it",
+      { workflowRunId: pending.workflowRunId, stepId: pending.stepId },
+    );
+  }
+
   if (!cache) {
     logger.warn("Cache not available, collect step cannot register");
     return;
   }
 
-  if (!pending.organizationId) {
-    logger.warn("Collect step has no organization, no event can complete it", {
-      workflowRunId: pending.workflowRunId,
-      stepId: pending.stepId,
-    });
-    return;
+  let key: string;
+  try {
+    key = collectKey(pending.organizationId, pending.correlationValue);
+  } catch {
+    throw new ValidationError(
+      "Collect step correlation value is not valid text",
+      {
+        workflowRunId: pending.workflowRunId,
+        stepId: pending.stepId,
+        correlationKey: pending.correlationKey,
+      },
+    );
   }
-
-  const key = collectKey(pending.organizationId, pending.correlationValue);
 
   // Atomically add to the pending list (avoids duplicate registrations)
   const script = `
@@ -333,13 +350,16 @@ export async function matchEvent(
     if (value === undefined || value === null) continue;
 
     const correlationValue = String(value);
-    const key = collectKey(event.organizationId, correlationValue);
-
-    // Avoid checking the same key twice (different paths, same value)
-    if (checked.has(key)) continue;
-    checked.add(key);
 
     try {
+      // A value no collect could be keyed on (a lone surrogate) matches
+      // nothing, and must not stop the other key paths from being checked
+      const key = collectKey(event.organizationId, correlationValue);
+
+      // Avoid checking the same key twice (different paths, same value)
+      if (checked.has(key)) continue;
+      checked.add(key);
+
       const resultJson = (await cache.eval(
         MATCH_EVENT_SCRIPT,
         1,
@@ -381,7 +401,7 @@ export async function matchEvent(
       }
     } catch (err) {
       logger.warn("Failed to match event against collect key", {
-        key,
+        keyPath,
         error: err instanceof Error ? err.message : String(err),
       });
     }
