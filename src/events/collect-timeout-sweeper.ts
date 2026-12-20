@@ -6,12 +6,15 @@
  * correlation value arrives, which may never happen, so this sweeps the
  * deadline index instead. Each deadline is claimed atomically, so with many
  * workers each timeout is dispatched once, and a resume for a collect that
- * already completed is a no-op
+ * already completed is a no-op. The same list carries resumes whose dispatch
+ * failed, completions with their collected events included, so a failed send
+ * is retried instead of lost
  */
 
 import { getHatchet } from "lib/hatchet";
 import logger from "lib/logger";
 import {
+  RESUME_RETRY_DELAY_MS,
   claimDueCollectTimeouts,
   removeCollect,
   scheduleCollectTimeout,
@@ -22,9 +25,6 @@ import { withTimeout } from "./withTimeout";
 import type { CollectDeadline } from "../dsl/collect-state";
 
 const SWEEP_INTERVAL_MS = 15 * 1_000;
-
-/** Retry a failed timeout dispatch after this long */
-const RETRY_DELAY_MS = 60 * 1_000;
 
 /** Hard ceiling on one dispatch, as the event router uses */
 const DISPATCH_TIMEOUT_MS = 15_000;
@@ -43,13 +43,16 @@ type SweepDeps = {
 
 const defaultDeps: SweepDeps = {
   claimDue: () => claimDueCollectTimeouts(Date.now()),
-  removePending: (d) =>
-    removeCollect(
+  removePending: async (d) => {
+    if (d.correlationValue === undefined) return;
+
+    await removeCollect(
       d.organizationId,
       d.correlationValue,
       d.workflowRunId,
       d.stepId,
-    ),
+    );
+  },
   dispatch: async (payload) => {
     await withTimeout(
       getHatchet().event.push("workflow:execute", payload),
@@ -57,7 +60,8 @@ const defaultDeps: SweepDeps = {
       "dispatch:collect-timeout",
     );
   },
-  reschedule: (d) => scheduleCollectTimeout(d, Date.now() + RETRY_DELAY_MS),
+  reschedule: (d) =>
+    scheduleCollectTimeout(d, Date.now() + RESUME_RETRY_DELAY_MS),
 };
 
 /**
@@ -69,8 +73,11 @@ export async function sweepCollectTimeouts(
   const due = await deps.claimDue();
 
   for (const deadline of due) {
+    // A retried resume has no pending collect left to drop
+    const isTimeout = deadline.correlationValue !== undefined;
+
     try {
-      await deps.removePending(deadline);
+      if (isTimeout) await deps.removePending(deadline);
     } catch (err) {
       logger.warn("Failed to remove timed out collect", {
         workflowRunId: deadline.workflowRunId,
@@ -85,16 +92,24 @@ export async function sweepCollectTimeouts(
           runId: deadline.workflowRunId,
           organizationId: deadline.organizationId,
           stepId: deadline.stepId,
-          outcome: "timedOut",
+          outcome: deadline.outcome ?? "timedOut",
+          ...(deadline.outcome === "completed" && {
+            collectedEvents: deadline.collectedEvents ?? {},
+          }),
         }),
       );
 
-      logger.info("Collect step timed out, resuming workflow", {
-        workflowRunId: deadline.workflowRunId,
-        stepId: deadline.stepId,
-      });
+      logger.info(
+        isTimeout
+          ? "Collect step timed out, resuming workflow"
+          : "Retried collect resume, resuming workflow",
+        {
+          workflowRunId: deadline.workflowRunId,
+          stepId: deadline.stepId,
+        },
+      );
     } catch (err) {
-      logger.warn("Failed to dispatch collect timeout, retrying later", {
+      logger.warn("Failed to dispatch collect resume, retrying later", {
         workflowRunId: deadline.workflowRunId,
         stepId: deadline.stepId,
         error: err instanceof Error ? err.message : String(err),

@@ -33,7 +33,7 @@ import logger from "lib/logger";
 import { matchEvent as matchCollectEvent } from "../dsl/collect-state";
 import BatchAccumulator from "./batch-accumulator";
 import { evaluateCel } from "./cel-evaluator";
-import { collectResumePayload } from "./collect-resume";
+import { dispatchCollectOutcomes } from "./collect-dispatch";
 import { claimEvent, runClaimed } from "./dedup";
 import { withRetry, writeToDlq } from "./dlq";
 import { validateEventData } from "./schema-validator";
@@ -924,40 +924,30 @@ async function dispatchEvent(
         correlationValue: completed.correlationValue,
         receivedEvents: Object.keys(completed.receivedEvents),
       });
-
-      // The worker reloads the stored definition and continues the run
-      await pushExecute(
-        hatchet,
-        collectResumePayload({
-          runId: completed.workflowRunId,
-          organizationId: event.organizationId,
-          stepId: completed.stepId,
-          outcome: "completed",
-          collectedEvents: completed.receivedEvents,
-          traceContext: injectTraceContext(),
-        }),
-      );
     }
 
-    // Resume timed-out workflows so they don't dangle
     for (const timedOut of timedOutCollects) {
       logger.warn("Collect step timed out, notifying workflow", {
         eventId: event.id,
         workflowRunId: timedOut.workflowRunId,
         stepId: timedOut.stepId,
       });
-
-      await pushExecute(
-        hatchet,
-        collectResumePayload({
-          runId: timedOut.workflowRunId,
-          organizationId: event.organizationId,
-          stepId: timedOut.stepId,
-          outcome: "timedOut",
-          traceContext: injectTraceContext(),
-        }),
-      );
     }
+
+    // A failed completion send is retried with its events, never lost
+    await dispatchCollectOutcomes(
+      {
+        organizationId: event.organizationId,
+        completed: completedCollects,
+        timedOut: timedOutCollects,
+        traceContext: injectTraceContext,
+      },
+      {
+        push: async (payload) => {
+          await pushExecute(hatchet, payload);
+        },
+      },
+    );
   } catch (err) {
     logger.warn("Failed to check collect step matches", {
       eventId: event.id,

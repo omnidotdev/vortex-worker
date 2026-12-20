@@ -5,9 +5,11 @@
  * A run executes its steps breadth-first. When a collect step parks the run,
  * the loop stops at once and hands back what the run needs to continue: the
  * steps still queued and the steps already run. The task saves that as a
- * checkpoint and marks the run waiting. A resume takes the checkpoint, which
- * only one resume can do, reloads the workflow's stored definition, and
- * continues from the steps after the collect
+ * checkpoint and marks the run waiting. A resume first claims the run in the
+ * database, which only one resume can do, then takes the checkpoint, reloads
+ * the workflow's stored definition, and continues from the steps after the
+ * collect. Claiming first means a failed claim leaves the checkpoint in place,
+ * so the resume can be tried again
  */
 
 import { NotFoundError, ValidationError } from "lib/errors";
@@ -214,14 +216,19 @@ export type ResumeStore = {
     stepId: string,
   ) => Promise<RunCheckpoint | null>;
   /**
-   * Atomically move a waiting run back to running. Returns null when the run
-   * is not waiting (cancelled, failed, or already resumed)
+   * Atomically move a run waiting on `wait.stepId` back to running, only when
+   * it belongs to `wait.organizationId`. Returns null when the run is not
+   * waiting there (cancelled, failed, already resumed, or another
+   * organization's)
    */
   claimWaitingRun: (
     runId: string,
+    wait: { stepId: string; organizationId: string },
   ) => Promise<{ workflowId: string | null } | null>;
   loadWorkflow: (workflowId: string) => Promise<{
     organizationId: string;
+    /** False once the workflow is turned off */
+    isActive?: boolean;
     definition: WorkflowDefinition | Record<string, unknown>;
   } | null>;
 };
@@ -252,9 +259,11 @@ export type ResumePlan = {
 
 /**
  * Prepare to continue a run parked on a collect step. Returns null when there
- * is nothing to resume: another resume already took the run, or the run is
- * no longer waiting. Throws `ClaimedResumeError` when the run was claimed but
- * cannot continue
+ * is nothing to resume: another resume already took the run, the run is no
+ * longer waiting on this step, or it is another organization's. Throws
+ * `ClaimedResumeError` when the run was claimed but cannot continue. Any
+ * other error means the run was not claimed and its checkpoint is untouched,
+ * so the resume can be retried
  */
 export async function prepareCollectResume({
   runId,
@@ -269,21 +278,28 @@ export async function prepareCollectResume({
   store: ResumeStore;
   log: Log;
 }): Promise<ResumePlan | null> {
-  const checkpoint = await store.takeCheckpoint(runId, resume.stepId);
-  if (!checkpoint) {
+  // Claim before taking the checkpoint: the claim can fail on a database
+  // error, and the checkpoint must survive that for a retry
+  const run = await store.claimWaitingRun(runId, {
+    stepId: resume.stepId,
+    organizationId,
+  });
+  if (!run) {
     log(
-      `Run ${runId} is not waiting on step ${resume.stepId}, nothing to resume`,
+      `Run ${runId} is not waiting on step ${resume.stepId} in this organization, nothing to resume`,
     );
     return null;
   }
 
-  const run = await store.claimWaitingRun(runId);
-  if (!run) {
-    log(`Run ${runId} is no longer waiting, nothing to resume`);
-    return null;
-  }
-
   try {
+    const checkpoint = await store.takeCheckpoint(runId, resume.stepId);
+    if (!checkpoint) {
+      throw new NotFoundError(
+        "The state this run saved while waiting is gone",
+        { runId, stepId: resume.stepId },
+      );
+    }
+
     if (checkpoint.organizationId !== organizationId) {
       throw new ValidationError(
         "Resume does not belong to the run's organization",
@@ -297,6 +313,13 @@ export async function prepareCollectResume({
     if (!workflow || workflow.organizationId !== checkpoint.organizationId) {
       throw new NotFoundError(
         "The workflow for this run was not found in its organization",
+        { runId },
+      );
+    }
+
+    if (workflow.isActive === false) {
+      throw new ValidationError(
+        "The workflow was turned off while this run was waiting",
         { runId },
       );
     }
@@ -338,10 +361,61 @@ export async function prepareCollectResume({
       stepNameToId,
       ctx,
       result,
-      queue: [...findNextSteps(def, resume.stepId), ...queued],
+      // Breadth-first, as without the pause: steps queued before the collect
+      // ran come first, then the collect's own next steps
+      queue: [...queued, ...findNextSteps(def, resume.stepId)],
       visited: new Set(checkpoint.visited),
     };
   } catch (err) {
     throw new ClaimedResumeError(err);
+  }
+}
+
+/**
+ * Settle a resume that failed. A run the resume claimed cannot continue, so
+ * it is failed. A resume that never claimed the run left its checkpoint in
+ * place, so it is sent again later, a completion with its collected events
+ */
+export async function settleFailedResume(
+  error: unknown,
+  {
+    runId,
+    organizationId,
+    resume,
+  }: { runId: string; organizationId: string; resume: CollectResume },
+  deps: {
+    failRun: (error: ClaimedResumeError) => Promise<void>;
+    scheduleRetry: (retry: {
+      workflowRunId: string;
+      organizationId: string;
+      stepId: string;
+      outcome: CollectResume["outcome"];
+      collectedEvents?: Record<string, unknown>;
+    }) => Promise<void>;
+    log: Log;
+  },
+): Promise<void> {
+  if (error instanceof ClaimedResumeError) {
+    await deps.failRun(error);
+    return;
+  }
+
+  try {
+    await deps.scheduleRetry({
+      workflowRunId: runId,
+      organizationId,
+      stepId: resume.stepId,
+      outcome: resume.outcome,
+      ...(resume.collectedEvents && {
+        collectedEvents: resume.collectedEvents,
+      }),
+    });
+    deps.log(
+      `Resume of run ${runId} failed before it took the run, retrying later`,
+    );
+  } catch {
+    // The run stays waiting, and the reaper fails it once it is past its
+    // deadline
+    deps.log(`Resume of run ${runId} failed and could not be retried`);
   }
 }

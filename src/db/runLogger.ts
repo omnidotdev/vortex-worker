@@ -4,12 +4,16 @@
  */
 
 import { recordUsage } from "billing";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import logger from "lib/logger";
 import { getDb } from "./index";
 import { formatStoredError, redactSensitive } from "./redact";
-import { workflowRunTable, workflowStepLogTable } from "./schema";
+import {
+  workflowRunTable,
+  workflowStepLogTable,
+  workflowTable,
+} from "./schema";
 
 type RunStatus =
   | "pending"
@@ -184,19 +188,43 @@ export async function logStepSkipped(
 }
 
 /**
+ * Idempotency key for the compute time of one stretch of a run, from
+ * `startedAt` until it parks, completes, or fails. A run that parks and then
+ * fails before it waits (its collect could not register) reports the same
+ * stretch twice; the shared key bills it once. A resumed run restarts its
+ * clock, so each stretch has its own key
+ */
+export const computeUsageKey = (runId: string, startedAt: Date): string =>
+  `compute-${runId}-${startedAt.getTime()}`;
+
+/** The collect step a parked run waits on, and its deadline */
+export type RunWait = {
+  stepId: string;
+  /** Absolute timestamp (ms) when the collect times out */
+  deadline: number;
+};
+
+/**
  * Park a running run while a collect step waits for its events. Records the
- * compute time used so far, since the wait itself is not compute. Returns
- * false when the run is no longer running (it was cancelled meanwhile)
+ * step and the collect's deadline on the run, so the API's stale run reaper
+ * can fail a run left waiting, and the compute time used so far, since the
+ * wait itself is not compute. Returns false when the run is no longer running
+ * (it was cancelled meanwhile)
  */
 export async function markRunWaiting(
   runId: string,
+  wait: RunWait,
   organizationId?: string,
 ): Promise<boolean> {
   const db = getDb();
 
   const [run] = await db
     .update(workflowRunTable)
-    .set({ status: "waiting" as RunStatus })
+    .set({
+      status: "waiting" as RunStatus,
+      waitingStepId: wait.stepId,
+      waitingUntil: new Date(wait.deadline),
+    })
     .where(
       and(
         eq(workflowRunTable.id, runId),
@@ -208,13 +236,12 @@ export async function markRunWaiting(
   if (!run) return false;
 
   if (organizationId && run.startedAt) {
-    const startedAt = run.startedAt.getTime();
     void recordUsage(
       "organization",
       organizationId,
       "compute_ms",
-      Date.now() - startedAt,
-      `compute-${runId}-${startedAt}`,
+      Date.now() - run.startedAt.getTime(),
+      computeUsageKey(runId, run.startedAt),
     );
   }
 
@@ -222,23 +249,39 @@ export async function markRunWaiting(
 }
 
 /**
- * Move a waiting run back to running, at most once. Restarts its clock, so
- * the run's compute time and the stale run reaper count only the resumed
- * part. Returns null when the run is not waiting (cancelled, failed, or
- * already resumed)
+ * Move a run waiting on `stepId` back to running, at most once. Only a run of
+ * `organizationId`'s workflows can be claimed, so a resume from another
+ * organization takes nothing. Restarts its clock, so the run's compute time
+ * and the stale run reaper count only the resumed part. Returns null when the
+ * run is not waiting there (cancelled, failed, already resumed, or waiting on
+ * another step)
  */
 export async function claimWaitingRun(
   runId: string,
+  { stepId, organizationId }: { stepId: string; organizationId: string },
 ): Promise<{ workflowId: string | null } | null> {
   const db = getDb();
 
   const [run] = await db
     .update(workflowRunTable)
-    .set({ status: "running" as RunStatus, startedAt: new Date() })
+    .set({
+      status: "running" as RunStatus,
+      startedAt: new Date(),
+      waitingStepId: null,
+      waitingUntil: null,
+    })
     .where(
       and(
         eq(workflowRunTable.id, runId),
         eq(workflowRunTable.status, "waiting"),
+        eq(workflowRunTable.waitingStepId, stepId),
+        inArray(
+          workflowRunTable.workflowId,
+          db
+            .select({ id: workflowTable.id })
+            .from(workflowTable)
+            .where(eq(workflowTable.organizationId, organizationId)),
+        ),
       ),
     )
     .returning({ workflowId: workflowRunTable.workflowId });
@@ -278,7 +321,7 @@ export async function markRunComplete(
         organizationId,
         "compute_ms",
         durationMs,
-        `compute-${runId}`,
+        computeUsageKey(runId, run.startedAt),
       );
     } else {
       logger.warn("Cannot record compute_ms: run missing startedAt", {
@@ -307,6 +350,8 @@ export async function markRunFailed(
       status: "failed" as RunStatus,
       error: errorMessage,
       completedAt: new Date(),
+      waitingStepId: null,
+      waitingUntil: null,
     })
     .where(eq(workflowRunTable.id, runId));
 
@@ -323,7 +368,7 @@ export async function markRunFailed(
         organizationId,
         "compute_ms",
         durationMs,
-        `compute-${runId}`,
+        computeUsageKey(runId, run.startedAt),
       );
     } else {
       logger.warn("Cannot record compute_ms: run missing startedAt", {

@@ -8,7 +8,8 @@
  * - `vortex:collect-index:key-paths`: SET of active correlation key paths,
  *   outside the namespace any correlation value can reach
  * - `vortex:collect-index:deadlines`: ZSET of pending collects scored by
- *   their deadline, so a timeout fires even when no later event arrives
+ *   their deadline, so a timeout fires even when no later event arrives, and
+ *   of resumes to send again after their dispatch failed
  *
  * Each organization has its own key per value, so another organization's
  * registration can never change this one's list or its lifetime
@@ -19,7 +20,7 @@
  */
 
 import { cacheClient } from "lib/cache/client";
-import { ValidationError } from "lib/errors";
+import { ConfigError, ValidationError } from "lib/errors";
 import logger from "lib/logger";
 
 import type { Redis } from "iovalkey";
@@ -469,16 +470,46 @@ export async function removeCollect(
   );
 }
 
-/** A pending collect's deadline entry */
+/**
+ * An entry in the collect sweep list: a pending collect's deadline, or a
+ * resume to send again after its dispatch failed
+ */
 export type CollectDeadline = {
   workflowRunId: string;
   organizationId: string;
   stepId: string;
-  correlationValue: string;
+  /**
+   * The pending collect a deadline times out, dropped when it fires so a late
+   * event cannot complete it. A retried resume has none
+   */
+  correlationValue?: string;
+  /** How a retried resume finished its collect; a deadline times it out */
+  outcome?: "completed" | "timedOut";
+  /** Events that completed the collect, kept for a retried completion */
+  collectedEvents?: Record<string, unknown>;
 };
 
-/** Key for the ZSET of pending collect deadlines */
+/** Key for the ZSET of pending collect deadlines and retried resumes */
 const DEADLINES_KEY = "vortex:collect-index:deadlines";
+
+/** Retry a failed resume dispatch after this long */
+export const RESUME_RETRY_DELAY_MS = 60 * 1_000;
+
+/**
+ * The sweep list member for an entry. Fields are written in a fixed order,
+ * so the member a deadline was scheduled with can be rebuilt to remove it
+ */
+const sweepMember = (entry: CollectDeadline): string =>
+  JSON.stringify({
+    workflowRunId: entry.workflowRunId,
+    organizationId: entry.organizationId,
+    stepId: entry.stepId,
+    ...(entry.correlationValue !== undefined && {
+      correlationValue: entry.correlationValue,
+    }),
+    ...(entry.outcome && { outcome: entry.outcome }),
+    ...(entry.collectedEvents && { collectedEvents: entry.collectedEvents }),
+  });
 
 /**
  * Track a pending collect's deadline, so the timeout sweeper resumes its run
@@ -492,7 +523,71 @@ export async function scheduleCollectTimeout(
 ): Promise<void> {
   if (!cache) return;
 
-  await cache.zadd(DEADLINES_KEY, at, JSON.stringify(entry));
+  await cache.zadd(DEADLINES_KEY, at, sweepMember(entry));
+}
+
+/**
+ * Drop a collect's deadline once the collect completes, so its timeout never
+ * fires
+ */
+export async function removeCollectTimeout(
+  entry: Required<
+    Pick<
+      CollectDeadline,
+      "workflowRunId" | "organizationId" | "stepId" | "correlationValue"
+    >
+  >,
+  cache: Pick<Redis, "zrem"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) return;
+
+  await cache.zrem(
+    DEADLINES_KEY,
+    sweepMember({
+      workflowRunId: entry.workflowRunId,
+      organizationId: entry.organizationId,
+      stepId: entry.stepId,
+      correlationValue: entry.correlationValue,
+    }),
+  );
+}
+
+/**
+ * Send a resume again later, after its dispatch or its claim failed. A
+ * completion keeps its collected events, so they are never lost to a failed
+ * send. Throws without a cache, so the caller can log that the retry is lost
+ */
+export async function scheduleCollectRetry(
+  retry: Required<
+    Pick<
+      CollectDeadline,
+      "workflowRunId" | "organizationId" | "stepId" | "outcome"
+    >
+  > &
+    Pick<CollectDeadline, "collectedEvents">,
+  at = Date.now() + RESUME_RETRY_DELAY_MS,
+  cache: Pick<Redis, "zadd"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) {
+    throw new ConfigError("Collect retries need the cache", {
+      workflowRunId: retry.workflowRunId,
+      stepId: retry.stepId,
+    });
+  }
+
+  await cache.zadd(
+    DEADLINES_KEY,
+    at,
+    sweepMember({
+      workflowRunId: retry.workflowRunId,
+      organizationId: retry.organizationId,
+      stepId: retry.stepId,
+      outcome: retry.outcome,
+      ...(retry.outcome === "completed" && {
+        collectedEvents: retry.collectedEvents ?? {},
+      }),
+    }),
+  );
 }
 
 /**
@@ -508,7 +603,7 @@ const CLAIM_DUE_SCRIPT = `
 `;
 
 /**
- * Take up to `limit` collect deadlines that passed by `now`
+ * Take up to `limit` collect deadlines and retries that are due by `now`
  */
 export async function claimDueCollectTimeouts(
   now: number,

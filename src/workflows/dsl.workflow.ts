@@ -18,7 +18,11 @@ import {
   markRunWaiting,
 } from "../db/runLogger";
 import { workflowRunTable, workflowTable } from "../db/schema";
-import { registerCollect, scheduleCollectTimeout } from "../dsl/collect-state";
+import {
+  registerCollect,
+  scheduleCollectRetry,
+  scheduleCollectTimeout,
+} from "../dsl/collect-state";
 import {
   createExecutionContext,
   findRootSteps,
@@ -27,11 +31,11 @@ import {
 import { saveCheckpoint, takeCheckpoint } from "../dsl/run-checkpoint";
 import { publish } from "../events/publisher";
 import {
-  ClaimedResumeError,
   checkpointFor,
   normalizeDefinition,
   prepareCollectResume,
   runSteps,
+  settleFailedResume,
 } from "./dslRun";
 
 import type { ExecutionContext, Step, WorkflowDefinition } from "../dsl/types";
@@ -73,6 +77,7 @@ const resumeStore: ResumeStore = {
     const [workflow] = await getDb()
       .select({
         organizationId: workflowTable.organizationId,
+        isActive: workflowTable.isActive,
         definition: workflowTable.definition,
       })
       .from(workflowTable)
@@ -82,6 +87,7 @@ const resumeStore: ResumeStore = {
     return workflow
       ? {
           organizationId: workflow.organizationId,
+          isActive: workflow.isActive,
           definition: workflow.definition as Record<string, unknown>,
         }
       : null;
@@ -176,21 +182,32 @@ async function parkRun(
     waitFor.timeout,
   );
 
-  if (!(await markRunWaiting(dbRunId, organizationId))) {
+  const parked = await markRunWaiting(
+    dbRunId,
+    { stepId: outcome.stepId, deadline: waitFor.timeout },
+    organizationId,
+  );
+  if (!parked) {
     await takeCheckpoint(dbRunId, outcome.stepId);
     return false;
   }
 
-  await registerCollect(waitFor);
-  await scheduleCollectTimeout(
-    {
-      workflowRunId: dbRunId,
-      organizationId: waitFor.organizationId ?? "",
-      stepId: waitFor.stepId,
-      correlationValue: waitFor.correlationValue,
-    },
-    waitFor.timeout,
-  );
+  try {
+    await registerCollect(waitFor);
+    await scheduleCollectTimeout(
+      {
+        workflowRunId: dbRunId,
+        organizationId: waitFor.organizationId ?? "",
+        stepId: waitFor.stepId,
+        correlationValue: waitFor.correlationValue,
+      },
+      waitFor.timeout,
+    );
+  } catch (err) {
+    // The run fails, so its saved state is of no use
+    await takeCheckpoint(dbRunId, outcome.stepId).catch(() => null);
+    throw err;
+  }
 
   return true;
 }
@@ -339,11 +356,20 @@ async function resumeCollectRun(
       log: (message) => ctx.log(message),
     });
   } catch (error) {
-    // Fail a run this resume claimed, so it is not left running forever
-    if (error instanceof ClaimedResumeError) {
-      redactError(error);
-      await markRunFailed(runId, error, organizationId);
-    }
+    // Fail a run this resume claimed, so it is not left running forever, or
+    // send a resume that never took the run again later
+    await settleFailedResume(
+      error,
+      { runId, organizationId, resume },
+      {
+        failRun: async (claimed) => {
+          redactError(claimed);
+          await markRunFailed(runId, claimed, organizationId);
+        },
+        scheduleRetry: (retry) => scheduleCollectRetry(retry),
+        log: (message) => runLogger.warn(message),
+      },
+    );
     throw error;
   }
 

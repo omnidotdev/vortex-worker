@@ -217,6 +217,10 @@ export const workflowRunTable = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
+    // A run parked on a collect step: the step it waits on and the collect's
+    // deadline, so vortex-api's stale run reaper can fail a run left waiting
+    waitingStepId: text("waiting_step_id"),
+    waitingUntil: timestamp("waiting_until", { withTimezone: true }),
   },
   (table) => [
     index("workflow_run_workflow_id_idx").on(table.workflowId),
