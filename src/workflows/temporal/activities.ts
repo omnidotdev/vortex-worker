@@ -5,6 +5,7 @@
  * They wrap the existing DSL executor logic to run within Temporal's activity context.
  */
 
+import { ValidationError } from "lib/errors";
 import {
   createExecutionContext,
   executeStep,
@@ -120,7 +121,19 @@ export async function executeWorkflowStep(
   const { definition, step, context } = input;
 
   // Execute the step using existing DSL executor logic
-  const { nextSteps, result } = await executeStep(definition, step, context);
+  const { nextSteps, result, waitFor } = await executeStep(
+    definition,
+    step,
+    context,
+  );
+
+  // Only the default run loop can park a run until events arrive
+  if (waitFor) {
+    throw new ValidationError(
+      "Collect steps are not supported on this workflow's executor",
+      { stepId: step.id },
+    );
+  }
 
   return {
     stepId: step.id,

@@ -7,6 +7,9 @@
  *   contain the separator)
  * - `vortex:collect-index:key-paths`: SET of active correlation key paths,
  *   outside the namespace any correlation value can reach
+ * - `vortex:collect-index:deadlines`: ZSET of pending collects scored by
+ *   their deadline, so a timeout fires even when no later event arrives, and
+ *   of resumes to send again after their dispatch failed
  *
  * Each organization has its own key per value, so another organization's
  * registration can never change this one's list or its lifetime
@@ -17,7 +20,7 @@
  */
 
 import { cacheClient } from "lib/cache/client";
-import { ValidationError } from "lib/errors";
+import { ConfigError, ValidationError } from "lib/errors";
 import logger from "lib/logger";
 
 import type { Redis } from "iovalkey";
@@ -104,17 +107,11 @@ function getByPath(obj: Record<string, unknown>, path: string): unknown {
 }
 
 /**
- * Register a pending collect (called when workflow reaches a collect step).
- *
- * Adds the correlation key path to the active keys index so
- * `matchEvent` can do direct lookups instead of scanning.
+ * Check that some event could complete a pending collect, and return its
+ * cache key. Throws a `ValidationError` when none could, so the step fails
+ * instead of leaving its run waiting forever
  */
-export async function registerCollect(
-  pending: PendingCollect,
-  cache: CollectCache | null = cacheClient,
-): Promise<void> {
-  // Without an organization no event could ever complete or time out the
-  // collect, so fail the step instead of leaving the run waiting forever
+export function assertRegistrable(pending: PendingCollect): string {
   if (!pending.organizationId) {
     throw new ValidationError(
       "Collect step has no organization, so no event can complete it",
@@ -122,14 +119,8 @@ export async function registerCollect(
     );
   }
 
-  if (!cache) {
-    logger.warn("Cache not available, collect step cannot register");
-    return;
-  }
-
-  let key: string;
   try {
-    key = collectKey(pending.organizationId, pending.correlationValue);
+    return collectKey(pending.organizationId, pending.correlationValue);
   } catch {
     throw new ValidationError(
       "Collect step correlation value is not valid text",
@@ -139,6 +130,24 @@ export async function registerCollect(
         correlationKey: pending.correlationKey,
       },
     );
+  }
+}
+
+/**
+ * Register a pending collect (called when workflow reaches a collect step).
+ *
+ * Adds the correlation key path to the active keys index so
+ * `matchEvent` can do direct lookups instead of scanning.
+ */
+export async function registerCollect(
+  pending: PendingCollect,
+  cache: CollectCache | null = cacheClient,
+): Promise<void> {
+  const key = assertRegistrable(pending);
+
+  if (!cache) {
+    logger.warn("Cache not available, collect step cannot register");
+    return;
   }
 
   // Atomically add to the pending list (avoids duplicate registrations)
@@ -412,7 +421,6 @@ export async function matchEvent(
 
 /**
  * Remove a pending collect (on completion or timeout)
- * @knipignore
  */
 export async function removeCollect(
   organizationId: string,
@@ -460,4 +468,166 @@ export async function removeCollect(
     stepId,
     String(Date.now()),
   );
+}
+
+/**
+ * An entry in the collect sweep list: a pending collect's deadline, or a
+ * resume to send again after its dispatch failed
+ */
+export type CollectDeadline = {
+  workflowRunId: string;
+  organizationId: string;
+  stepId: string;
+  /**
+   * The pending collect a deadline times out, dropped when it fires so a late
+   * event cannot complete it. A retried resume has none
+   */
+  correlationValue?: string;
+  /** How a retried resume finished its collect; a deadline times it out */
+  outcome?: "completed" | "timedOut";
+  /** Events that completed the collect, kept for a retried completion */
+  collectedEvents?: Record<string, unknown>;
+};
+
+/** Key for the ZSET of pending collect deadlines and retried resumes */
+const DEADLINES_KEY = "vortex:collect-index:deadlines";
+
+/** Retry a failed resume dispatch after this long */
+export const RESUME_RETRY_DELAY_MS = 60 * 1_000;
+
+/**
+ * The sweep list member for an entry. Fields are written in a fixed order,
+ * so the member a deadline was scheduled with can be rebuilt to remove it
+ */
+const sweepMember = (entry: CollectDeadline): string =>
+  JSON.stringify({
+    workflowRunId: entry.workflowRunId,
+    organizationId: entry.organizationId,
+    stepId: entry.stepId,
+    ...(entry.correlationValue !== undefined && {
+      correlationValue: entry.correlationValue,
+    }),
+    ...(entry.outcome && { outcome: entry.outcome }),
+    ...(entry.collectedEvents && { collectedEvents: entry.collectedEvents }),
+  });
+
+/**
+ * Track a pending collect's deadline, so the timeout sweeper resumes its run
+ * once `at` passes. The pending entry itself expires with its key, so without
+ * this a collect whose events never arrive would leave its run waiting forever
+ */
+export async function scheduleCollectTimeout(
+  entry: CollectDeadline,
+  at: number,
+  cache: Pick<Redis, "zadd"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) return;
+
+  await cache.zadd(DEADLINES_KEY, at, sweepMember(entry));
+}
+
+/**
+ * Drop a collect's deadline once the collect completes, so its timeout never
+ * fires
+ */
+export async function removeCollectTimeout(
+  entry: Required<
+    Pick<
+      CollectDeadline,
+      "workflowRunId" | "organizationId" | "stepId" | "correlationValue"
+    >
+  >,
+  cache: Pick<Redis, "zrem"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) return;
+
+  await cache.zrem(
+    DEADLINES_KEY,
+    sweepMember({
+      workflowRunId: entry.workflowRunId,
+      organizationId: entry.organizationId,
+      stepId: entry.stepId,
+      correlationValue: entry.correlationValue,
+    }),
+  );
+}
+
+/**
+ * Send a resume again later, after its dispatch or its claim failed. A
+ * completion keeps its collected events, so they are never lost to a failed
+ * send. Throws without a cache, so the caller can log that the retry is lost
+ */
+export async function scheduleCollectRetry(
+  retry: Required<
+    Pick<
+      CollectDeadline,
+      "workflowRunId" | "organizationId" | "stepId" | "outcome"
+    >
+  > &
+    Pick<CollectDeadline, "collectedEvents">,
+  at = Date.now() + RESUME_RETRY_DELAY_MS,
+  cache: Pick<Redis, "zadd"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) {
+    throw new ConfigError("Collect retries need the cache", {
+      workflowRunId: retry.workflowRunId,
+      stepId: retry.stepId,
+    });
+  }
+
+  await cache.zadd(
+    DEADLINES_KEY,
+    at,
+    sweepMember({
+      workflowRunId: retry.workflowRunId,
+      organizationId: retry.organizationId,
+      stepId: retry.stepId,
+      outcome: retry.outcome,
+      ...(retry.outcome === "completed" && {
+        collectedEvents: retry.collectedEvents ?? {},
+      }),
+    }),
+  );
+}
+
+/**
+ * Atomically take collect deadlines that have passed, so each is handed to
+ * exactly one worker
+ */
+const CLAIM_DUE_SCRIPT = `
+  local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+  for _, member in ipairs(due) do
+    redis.call('ZREM', KEYS[1], member)
+  end
+  return due
+`;
+
+/**
+ * Take up to `limit` collect deadlines and retries that are due by `now`
+ */
+export async function claimDueCollectTimeouts(
+  now: number,
+  limit = 100,
+  cache: Pick<Redis, "eval"> | null = cacheClient,
+): Promise<CollectDeadline[]> {
+  if (!cache) return [];
+
+  const due = (await cache.eval(
+    CLAIM_DUE_SCRIPT,
+    1,
+    DEADLINES_KEY,
+    String(now),
+    String(limit),
+  )) as string[] | null;
+
+  const deadlines: CollectDeadline[] = [];
+  for (const member of due ?? []) {
+    try {
+      deadlines.push(JSON.parse(member) as CollectDeadline);
+    } catch {
+      logger.warn("Dropping unreadable collect deadline entry");
+    }
+  }
+
+  return deadlines;
 }

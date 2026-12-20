@@ -20,6 +20,10 @@ import { getHatchet } from "lib/hatchet";
 import { inspectHatchetToken } from "lib/hatchetToken";
 import { isInternalSecret } from "lib/internalSecret";
 import logger from "lib/logger";
+import {
+  startCollectTimeoutSweeper,
+  stopCollectTimeoutSweeper,
+} from "./events/collect-timeout-sweeper";
 import EventsConsumer from "./events/consumer";
 import OutboxSweeper from "./events/outbox";
 import { closePublisher, initPublisher } from "./events/publisher";
@@ -423,6 +427,9 @@ async function main() {
   // Start schedule queue flusher (delivers queued events when windows open)
   startScheduleQueueFlusher();
 
+  // Start collect timeout sweeper (resumes runs whose collect step timed out)
+  startCollectTimeoutSweeper();
+
   // Start subscription delivery retry poller
   const retryPollerInterval = startRetryPoller();
 
@@ -461,6 +468,7 @@ async function main() {
     closePublisher();
     clearInterval(retryPollerInterval);
     stopScheduleQueueFlusher();
+    stopCollectTimeoutSweeper();
     await shutdownAccumulators();
     await Promise.all([
       stopAmqpTriggerRunner(),
