@@ -76,6 +76,7 @@ export { webhookVerifyPlugin } from "./webhookVerify";
 export { xmlPlugin } from "./xml";
 export { zipPlugin } from "./zip";
 
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
 import { createProviderKeyResolver } from "../../integrations/providerKeys";
 import { agentPlugin } from "./agent";
 import { aggregatePlugin } from "./aggregate";
@@ -249,7 +250,32 @@ export const isBuiltinPlugin = (pluginId: string): boolean => {
 };
 
 /**
- * Execute a built-in plugin action.
+ * Built-in plugins that act with the worker's own platform credentials, so
+ * only platform-org system workflows may run them. `builtin:emailRender`
+ * renders official identity emails (password reset, email verification, ...)
+ * with the worker's render secret; a tenant running it could send those emails
+ * as Omni. vortex-api refuses these ids when a tenant saves a workflow
+ * (`PLATFORM_ONLY_PLUGIN_IDS`); keep the two lists in sync
+ */
+export const PLATFORM_ONLY_BUILTIN_PLUGINS: ReadonlySet<string> = new Set([
+  "builtin:emailRender",
+]);
+
+/**
+ * Whether an org may run a built-in plugin. Platform-only plugins need the
+ * platform org, and fail closed when either id is missing
+ */
+export const isPluginAllowedForOrg = (
+  pluginId: string,
+  organizationId: string | undefined,
+  platformOrgId: string | undefined = VORTEX_PLATFORM_ORG_ID,
+): boolean =>
+  !PLATFORM_ONLY_BUILTIN_PLUGINS.has(pluginId) ||
+  (!!organizationId && !!platformOrgId && organizationId === platformOrgId);
+
+/**
+ * Execute a built-in plugin action. A platform-only plugin is refused for any
+ * org but the platform org, whichever step type names it
  */
 export const executeBuiltinAction = async (
   pluginId: string,
@@ -262,6 +288,14 @@ export const executeBuiltinAction = async (
     return {
       success: false,
       error: `Built-in plugin not found: ${pluginId}`,
+      durationMs: 0,
+    };
+  }
+
+  if (!isPluginAllowedForOrg(pluginId, context?.organizationId)) {
+    return {
+      success: false,
+      error: `Built-in plugin not available: ${pluginId}`,
       durationMs: 0,
     };
   }
