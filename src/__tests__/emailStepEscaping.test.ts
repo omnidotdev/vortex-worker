@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
+import { VORTEX_PLATFORM_ORG_ID } from "lib/config/env.config";
 import { createExecutionContext, executeStep } from "../dsl/executor";
 
 import type { Step, WorkflowDefinition } from "../dsl/types";
@@ -59,7 +60,7 @@ const emailStep = (email: Record<string, unknown>): Step =>
 
 const run = async (step: Step, variables: Record<string, unknown> = {}) => {
   const def: WorkflowDefinition = { version: "1.0", steps: [step], edges: [] };
-  const ctx = createExecutionContext("wf", "run", {});
+  const ctx = createExecutionContext("wf", "run", {}, VORTEX_PLATFORM_ORG_ID);
   Object.assign(ctx.variables, variables);
   return executeStep(def, step, ctx);
 };

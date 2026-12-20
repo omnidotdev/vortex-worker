@@ -1,12 +1,18 @@
 /**
  * Built-in Email Plugin
  *
- * Sends emails via Herald through the notification provider.
+ * Sends emails via Herald through the notification provider. The worker's
+ * Herald key is Omni's own platform key, whose verified domains include Omni's
+ * protected sending domains, so only platform-org system workflows send with
+ * it. A tenant workflow's email must go out as its own workspace, from that
+ * workspace's own verified Herald domain, so it is refused here until the
+ * worker can send as the workspace
  */
 
 import { createNotificationProvider } from "@omnidotdev/providers";
 
 import { hasLineBreak, toHeaderLine } from "lib/emailSafety";
+import { isPlatformOrg } from "lib/platformOrg";
 
 import type { NotificationProvider } from "@omnidotdev/providers";
 import type { PluginCallResult, PluginContext } from "../types";
@@ -56,6 +62,13 @@ const getProvider = (): NotificationProvider => {
   return provider;
 };
 
+/**
+ * The step error for a tenant workflow's email. It names what the workspace
+ * needs, never the worker's own sender or configuration
+ */
+export const TENANT_EMAIL_UNAVAILABLE =
+  "Email from workflows sends from your workspace's own verified sending domain in Herald, which is not available for workflows yet";
+
 /** Email send input */
 type EmailSendInput = {
   /** Recipient email address(es) */
@@ -81,9 +94,19 @@ type EmailSendInput = {
  */
 const sendEmail = async (
   inputs: Record<string, unknown>,
-  _context?: PluginContext,
+  context?: PluginContext,
 ): Promise<PluginCallResult> => {
   const startTime = performance.now();
+
+  // The platform key sends only for the platform org, however the handler is
+  // reached, and a run with no org fails closed
+  if (!isPlatformOrg(context?.organizationId)) {
+    return {
+      success: false,
+      error: TENANT_EMAIL_UNAVAILABLE,
+      durationMs: performance.now() - startTime,
+    };
+  }
 
   try {
     const {

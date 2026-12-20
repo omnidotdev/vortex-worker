@@ -2559,10 +2559,12 @@ async function executeEmail(
     contentType: email.contentType,
     attachments: email.attachments,
   };
+  // The run's org, which decides who the email is sent as
   const pluginContext = {
     workflowId: ctx.workflowId,
     runId: ctx.runId,
     stepId: step.id,
+    organizationId: ctx.organizationId,
     config: {},
     secrets: {},
   };
