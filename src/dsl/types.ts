@@ -1577,6 +1577,12 @@ export const CollectEventMatcher = z.object({
 export type CollectEventMatcher = z.infer<typeof CollectEventMatcher>;
 
 /** Pause workflow and resume when matching cross-service events arrive */
+/**
+ * A step duration: a number with an optional ms, s, m, or h unit, where a
+ * bare number is milliseconds
+ */
+export const DURATION_PATTERN = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i;
+
 export const CollectStep = BaseStep.extend({
   type: z.literal("collect"),
   collect: z.object({
@@ -1584,8 +1590,11 @@ export const CollectStep = BaseStep.extend({
     events: z.array(CollectEventMatcher).min(1),
     /** Field in event data used to correlate events to this workflow run */
     correlationKey: z.string(),
-    /** How long to wait before timing out */
-    timeout: z.string().default("5m"),
+    /** How long to wait before timing out, such as 30s, 5m, or 2h */
+    timeout: z
+      .string()
+      .regex(DURATION_PATTERN, "Use a number with ms, s, m, or h")
+      .default("5m"),
     /** Completion mode */
     mode: z.enum(["all", "any", "n_of_m"]).default("all"),
     /** For n_of_m mode: minimum events needed */

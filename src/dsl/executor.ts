@@ -48,7 +48,7 @@ import { endSpan, startStepSpan } from "../tracing/propagation";
 import { assertRegistrable } from "./collect-state";
 import executeSaga from "./saga-executor";
 import { resolveTemplateEnv } from "./templateEnv";
-import { StepType } from "./types";
+import { DURATION_PATTERN, StepType } from "./types";
 import WindowStateManager from "./window-state";
 
 import type { PluginCallResult } from "../plugins/types";
@@ -4951,20 +4951,24 @@ async function executeAudio(
 // ============================================================================
 
 /**
- * Parse a delay string like "1s", "500ms", "2m" into milliseconds
+ * Parse a delay string like "1s", "500ms", "2m" into milliseconds. A bare
+ * number is milliseconds. Any other unit (such as "1d") is refused rather
+ * than read as some other length; vortex-api refuses it when the workflow is
+ * saved too (`lib/validation/durations`), so keep the two in sync
  */
 function parseDelay(delay: string): number {
-  const match = delay.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);
+  const match = DURATION_PATTERN.exec(delay);
   if (!match) {
-    return 1000; // Default 1 second
+    throw new ValidationError(
+      `Duration "${delay}" is not valid. Use a number with ms, s, m, or h, such as 30s, 5m, or 2h`,
+      { duration: delay },
+    );
   }
 
   const value = Number.parseFloat(match[1]);
   const unit = (match[2] || "ms").toLowerCase();
 
   switch (unit) {
-    case "ms":
-      return value;
     case "s":
       return value * 1000;
     case "m":
@@ -5016,6 +5020,11 @@ async function executeTryCatch(
     return branchResults;
   };
 
+  // Read the delay before running anything, so a bad one fails the step at once
+  const retryDelayMs = tryCatch.retryDelay
+    ? parseDelay(tryCatch.retryDelay)
+    : 0;
+
   // Try branch with retries
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -5035,8 +5044,8 @@ async function executeTryCatch(
           error: lastError.message,
         });
 
-        if (tryCatch.retryDelay) {
-          await sleep(parseDelay(tryCatch.retryDelay));
+        if (retryDelayMs > 0) {
+          await sleep(retryDelayMs);
         }
       }
     }
@@ -5260,7 +5269,7 @@ function prepareCollect(
   const { collect } = step;
 
   // Parse timeout string into absolute deadline
-  const timeoutMs = parseDelay(collect.timeout);
+  const timeoutMs = parseDelay(collect.timeout || "5m");
   const deadline = Date.now() + timeoutMs;
 
   // Extract the correlation value from trigger data or workflow variables
