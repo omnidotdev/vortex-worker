@@ -11,7 +11,13 @@ import { getDb } from "./index";
 import { formatStoredError, redactSensitive } from "./redact";
 import { workflowRunTable, workflowStepLogTable } from "./schema";
 
-type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+type RunStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "cancelled";
 type StepStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 
 export interface CreateWorkflowRunParams {
@@ -175,6 +181,69 @@ export async function logStepSkipped(
         eq(workflowStepLogTable.stepId, stepId),
       ),
     );
+}
+
+/**
+ * Park a running run while a collect step waits for its events. Records the
+ * compute time used so far, since the wait itself is not compute. Returns
+ * false when the run is no longer running (it was cancelled meanwhile)
+ */
+export async function markRunWaiting(
+  runId: string,
+  organizationId?: string,
+): Promise<boolean> {
+  const db = getDb();
+
+  const [run] = await db
+    .update(workflowRunTable)
+    .set({ status: "waiting" as RunStatus })
+    .where(
+      and(
+        eq(workflowRunTable.id, runId),
+        eq(workflowRunTable.status, "running"),
+      ),
+    )
+    .returning({ startedAt: workflowRunTable.startedAt });
+
+  if (!run) return false;
+
+  if (organizationId && run.startedAt) {
+    const startedAt = run.startedAt.getTime();
+    void recordUsage(
+      "organization",
+      organizationId,
+      "compute_ms",
+      Date.now() - startedAt,
+      `compute-${runId}-${startedAt}`,
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Move a waiting run back to running, at most once. Restarts its clock, so
+ * the run's compute time and the stale run reaper count only the resumed
+ * part. Returns null when the run is not waiting (cancelled, failed, or
+ * already resumed)
+ */
+export async function claimWaitingRun(
+  runId: string,
+): Promise<{ workflowId: string | null } | null> {
+  const db = getDb();
+
+  const [run] = await db
+    .update(workflowRunTable)
+    .set({ status: "running" as RunStatus, startedAt: new Date() })
+    .where(
+      and(
+        eq(workflowRunTable.id, runId),
+        eq(workflowRunTable.status, "waiting"),
+      ),
+    )
+    .returning({ workflowId: workflowRunTable.workflowId });
+
+  return run ?? null;
 }
 
 /**

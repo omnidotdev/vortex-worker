@@ -33,6 +33,7 @@ import logger from "lib/logger";
 import { matchEvent as matchCollectEvent } from "../dsl/collect-state";
 import BatchAccumulator from "./batch-accumulator";
 import { evaluateCel } from "./cel-evaluator";
+import { collectResumePayload } from "./collect-resume";
 import { claimEvent, runClaimed } from "./dedup";
 import { withRetry, writeToDlq } from "./dlq";
 import { validateEventData } from "./schema-validator";
@@ -924,23 +925,21 @@ async function dispatchEvent(
         receivedEvents: Object.keys(completed.receivedEvents),
       });
 
-      const traceCtx = injectTraceContext();
-
-      await pushExecute(hatchet, {
-        workflowId: `collect-resume-${completed.workflowRunId}`,
-        runId: completed.workflowRunId,
-        organizationId: event.organizationId,
-        traceContext: traceCtx,
-        triggerData: {
-          _collectResume: true,
+      // The worker reloads the stored definition and continues the run
+      await pushExecute(
+        hatchet,
+        collectResumePayload({
+          runId: completed.workflowRunId,
+          organizationId: event.organizationId,
           stepId: completed.stepId,
+          outcome: "completed",
           collectedEvents: completed.receivedEvents,
-          correlationValue: completed.correlationValue,
-        },
-      });
+          traceContext: injectTraceContext(),
+        }),
+      );
     }
 
-    // Notify timed-out workflows so they don't dangle
+    // Resume timed-out workflows so they don't dangle
     for (const timedOut of timedOutCollects) {
       logger.warn("Collect step timed out, notifying workflow", {
         eventId: event.id,
@@ -948,19 +947,16 @@ async function dispatchEvent(
         stepId: timedOut.stepId,
       });
 
-      const traceCtx = injectTraceContext();
-
-      await pushExecute(hatchet, {
-        workflowId: `collect-timeout-${timedOut.workflowRunId}`,
-        runId: timedOut.workflowRunId,
-        organizationId: event.organizationId,
-        traceContext: traceCtx,
-        triggerData: {
-          _collectTimeout: true,
+      await pushExecute(
+        hatchet,
+        collectResumePayload({
+          runId: timedOut.workflowRunId,
+          organizationId: event.organizationId,
           stepId: timedOut.stepId,
-          correlationValue: timedOut.correlationValue,
-        },
-      });
+          outcome: "timedOut",
+          traceContext: injectTraceContext(),
+        }),
+      );
     }
   } catch (err) {
     logger.warn("Failed to check collect step matches", {

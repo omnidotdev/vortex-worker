@@ -12,7 +12,7 @@
  * - Memory-based run storage
  */
 
-import { VortexError } from "lib/errors";
+import { ValidationError, VortexError } from "lib/errors";
 import logger from "lib/logger";
 import {
   createExecutionContext,
@@ -361,11 +361,19 @@ export class LocalExecutor implements WorkflowExecutor {
 
         try {
           // Execute the step
-          const { nextSteps, result } = await executeStep(
+          const { nextSteps, result, waitFor } = await executeStep(
             run.definition,
             step,
             execCtx,
           );
+
+          // Only the default run loop can park a run until events arrive
+          if (waitFor) {
+            throw new ValidationError(
+              "Collect steps are not supported on this workflow's executor",
+              { stepId: step.id },
+            );
+          }
 
           // Update step result
           stepResult.status = "completed";

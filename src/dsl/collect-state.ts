@@ -7,6 +7,8 @@
  *   contain the separator)
  * - `vortex:collect-index:key-paths`: SET of active correlation key paths,
  *   outside the namespace any correlation value can reach
+ * - `vortex:collect-index:deadlines`: ZSET of pending collects scored by
+ *   their deadline, so a timeout fires even when no later event arrives
  *
  * Each organization has its own key per value, so another organization's
  * registration can never change this one's list or its lifetime
@@ -104,17 +106,11 @@ function getByPath(obj: Record<string, unknown>, path: string): unknown {
 }
 
 /**
- * Register a pending collect (called when workflow reaches a collect step).
- *
- * Adds the correlation key path to the active keys index so
- * `matchEvent` can do direct lookups instead of scanning.
+ * Check that some event could complete a pending collect, and return its
+ * cache key. Throws a `ValidationError` when none could, so the step fails
+ * instead of leaving its run waiting forever
  */
-export async function registerCollect(
-  pending: PendingCollect,
-  cache: CollectCache | null = cacheClient,
-): Promise<void> {
-  // Without an organization no event could ever complete or time out the
-  // collect, so fail the step instead of leaving the run waiting forever
+export function assertRegistrable(pending: PendingCollect): string {
   if (!pending.organizationId) {
     throw new ValidationError(
       "Collect step has no organization, so no event can complete it",
@@ -122,14 +118,8 @@ export async function registerCollect(
     );
   }
 
-  if (!cache) {
-    logger.warn("Cache not available, collect step cannot register");
-    return;
-  }
-
-  let key: string;
   try {
-    key = collectKey(pending.organizationId, pending.correlationValue);
+    return collectKey(pending.organizationId, pending.correlationValue);
   } catch {
     throw new ValidationError(
       "Collect step correlation value is not valid text",
@@ -139,6 +129,24 @@ export async function registerCollect(
         correlationKey: pending.correlationKey,
       },
     );
+  }
+}
+
+/**
+ * Register a pending collect (called when workflow reaches a collect step).
+ *
+ * Adds the correlation key path to the active keys index so
+ * `matchEvent` can do direct lookups instead of scanning.
+ */
+export async function registerCollect(
+  pending: PendingCollect,
+  cache: CollectCache | null = cacheClient,
+): Promise<void> {
+  const key = assertRegistrable(pending);
+
+  if (!cache) {
+    logger.warn("Cache not available, collect step cannot register");
+    return;
   }
 
   // Atomically add to the pending list (avoids duplicate registrations)
@@ -412,7 +420,6 @@ export async function matchEvent(
 
 /**
  * Remove a pending collect (on completion or timeout)
- * @knipignore
  */
 export async function removeCollect(
   organizationId: string,
@@ -460,4 +467,72 @@ export async function removeCollect(
     stepId,
     String(Date.now()),
   );
+}
+
+/** A pending collect's deadline entry */
+export type CollectDeadline = {
+  workflowRunId: string;
+  organizationId: string;
+  stepId: string;
+  correlationValue: string;
+};
+
+/** Key for the ZSET of pending collect deadlines */
+const DEADLINES_KEY = "vortex:collect-index:deadlines";
+
+/**
+ * Track a pending collect's deadline, so the timeout sweeper resumes its run
+ * once `at` passes. The pending entry itself expires with its key, so without
+ * this a collect whose events never arrive would leave its run waiting forever
+ */
+export async function scheduleCollectTimeout(
+  entry: CollectDeadline,
+  at: number,
+  cache: Pick<Redis, "zadd"> | null = cacheClient,
+): Promise<void> {
+  if (!cache) return;
+
+  await cache.zadd(DEADLINES_KEY, at, JSON.stringify(entry));
+}
+
+/**
+ * Atomically take collect deadlines that have passed, so each is handed to
+ * exactly one worker
+ */
+const CLAIM_DUE_SCRIPT = `
+  local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+  for _, member in ipairs(due) do
+    redis.call('ZREM', KEYS[1], member)
+  end
+  return due
+`;
+
+/**
+ * Take up to `limit` collect deadlines that passed by `now`
+ */
+export async function claimDueCollectTimeouts(
+  now: number,
+  limit = 100,
+  cache: Pick<Redis, "eval"> | null = cacheClient,
+): Promise<CollectDeadline[]> {
+  if (!cache) return [];
+
+  const due = (await cache.eval(
+    CLAIM_DUE_SCRIPT,
+    1,
+    DEADLINES_KEY,
+    String(now),
+    String(limit),
+  )) as string[] | null;
+
+  const deadlines: CollectDeadline[] = [];
+  for (const member of due ?? []) {
+    try {
+      deadlines.push(JSON.parse(member) as CollectDeadline);
+    } catch {
+      logger.warn("Dropping unreadable collect deadline entry");
+    }
+  }
+
+  return deadlines;
 }

@@ -45,13 +45,14 @@ import {
 } from "../sandbox/runner";
 import { stateStore } from "../state";
 import { endSpan, startStepSpan } from "../tracing/propagation";
-import { registerCollect } from "./collect-state";
+import { assertRegistrable } from "./collect-state";
 import executeSaga from "./saga-executor";
 import { resolveTemplateEnv } from "./templateEnv";
 import { StepType } from "./types";
 import WindowStateManager from "./window-state";
 
 import type { PluginCallResult } from "../plugins/types";
+import type { PendingCollect } from "./collect-state";
 import type {
   ActionStep,
   AgentStep,
@@ -465,8 +466,17 @@ export async function executeStep(
   def: WorkflowDefinition,
   step: Step,
   ctx: ExecutionContext,
-): Promise<{ nextSteps: Step[]; result: unknown }> {
+): Promise<{
+  nextSteps: Step[];
+  result: unknown;
+  /**
+   * Set when the step parks the run until matching events arrive. The run
+   * loop must stop, register this, and run the next steps only on resume
+   */
+  waitFor?: PendingCollect;
+}> {
   const span = startStepSpan(step.id, step.type, step.name);
+  let waitFor: PendingCollect | undefined;
 
   try {
     assertKnownStepType(step);
@@ -591,7 +601,11 @@ export async function executeStep(
       // Distributed transactions
       .with({ type: "saga" }, (s) => executeSaga(s, ctx))
       // Cross-service event collection
-      .with({ type: "collect" }, (s) => executeCollect(s, ctx))
+      .with({ type: "collect" }, (s) => {
+        const wait = prepareCollect(s, ctx);
+        waitFor = wait.pending;
+        return wait.result;
+      })
       .exhaustive();
 
     ctx.stepResults[step.id] = result;
@@ -618,6 +632,14 @@ export async function executeStep(
         return doneSteps.length > 0 ? "done" : undefined;
       })
       .otherwise(() => undefined);
+
+    // A parked step hands back no next steps: they run when the run resumes
+    if (waitFor) {
+      span.setAttribute("vortex.step.status", "waiting");
+      endSpan(span);
+
+      return { nextSteps: [], result, waitFor };
+    }
 
     const nextSteps = findNextSteps(def, step.id, sourceHandle);
 
@@ -1102,8 +1124,14 @@ async function executeStepInternal(
     .with({ type: "rivet" }, (s) => executeRivet(s, ctx))
     // Distributed transactions
     .with({ type: "saga" }, (s) => executeSaga(s, ctx))
-    // Cross-service event collection
-    .with({ type: "collect" }, (s) => executeCollect(s, ctx))
+    // A nested block cannot park its run, so a collect there would never
+    // wait for its events
+    .with({ type: "collect" }, (s) => {
+      throw new ValidationError(
+        "A collect step must be on the workflow's main path, not inside a loop, parallel, or other block",
+        { stepId: s.id },
+      );
+    })
     .exhaustive();
 
   // Store result
@@ -5217,15 +5245,18 @@ async function executeStateWait(
 }
 
 /**
- * Execute a Collect step - pause workflow until matching external events arrive.
+ * Prepare a Collect step, which parks its run until matching external events
+ * arrive.
  *
- * Registers expected events in Valkey and returns a "waiting" status.
- * The event router resumes the workflow when all conditions are met.
+ * Validates the step and builds its pending registration. The run loop saves
+ * the run's state, marks it waiting, and only then registers the collect, so
+ * an event that arrives at once always finds a run ready to resume. The event
+ * router resumes the run when the events arrive or the timeout passes
  */
-async function executeCollect(
+function prepareCollect(
   step: CollectStep,
   ctx: ExecutionContext,
-): Promise<unknown> {
+): { pending: PendingCollect; result: Record<string, unknown> } {
   const { collect } = step;
 
   // Parse timeout string into absolute deadline
@@ -5247,7 +5278,7 @@ async function executeCollect(
     );
   }
 
-  await registerCollect({
+  const pending: PendingCollect = {
     workflowRunId: ctx.runId,
     organizationId: ctx.organizationId,
     stepId: step.id,
@@ -5262,17 +5293,21 @@ async function executeCollect(
     correlationValue: String(correlationValue),
     receivedEvents: {},
     timeout: deadline,
-  });
+  };
 
-  // Return waiting status; actual suspension is handled by the runtime
-  // (same pattern as the wait step with resumeOn: "event")
+  // Fail now when no event could ever complete the collect
+  assertRegistrable(pending);
+
   return {
-    status: "waiting",
-    resumeOn: "collect",
-    correlationKey: collect.correlationKey,
-    correlationValue: String(correlationValue),
-    expectedEvents: collect.events.map((e) => e.name),
-    mode: collect.mode,
-    timeoutAt: new Date(deadline).toISOString(),
+    pending,
+    result: {
+      status: "waiting",
+      resumeOn: "collect",
+      correlationKey: collect.correlationKey,
+      correlationValue: String(correlationValue),
+      expectedEvents: collect.events.map((e) => e.name),
+      mode: collect.mode,
+      timeoutAt: new Date(deadline).toISOString(),
+    },
   };
 }
