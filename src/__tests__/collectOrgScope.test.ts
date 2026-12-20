@@ -80,7 +80,9 @@ describe("collect state arguments", () => {
   it("does not register a collect without an organization", async () => {
     const { cache, evals } = recordingCache();
 
-    await registerCollect(pending({ organizationId: undefined }), cache);
+    await expect(
+      registerCollect(pending({ organizationId: undefined }), cache),
+    ).rejects.toThrow();
 
     expect(evals).toHaveLength(0);
   });
@@ -152,7 +154,7 @@ describe.skipIf(!valkey)("collect matching in Valkey", () => {
 
   it("a collect registered without an organization never matches", async () => {
     const collect = pending({ organizationId: undefined });
-    await registerCollect(collect, valkey);
+    await expect(registerCollect(collect, valkey)).rejects.toThrow();
 
     const result = await matchEvent(
       event("org-a", collect.correlationValue),
