@@ -2,4 +2,4 @@
 "@omnidotdev/vortex-worker": minor
 ---
 
-Email steps now send as your workspace through Herald, from your workspace's own verified sending domain. A workspace without a verified sending domain gets a clear step error.
+Email steps outside the Omni platform workspace now send from the workspace's own verified Herald domain and count against the workspace's own Herald plan. A step that sets attachments now fails, since attachments were never sent.

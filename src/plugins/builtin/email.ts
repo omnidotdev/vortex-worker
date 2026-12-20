@@ -90,6 +90,14 @@ const SENT_STATUSES: ReadonlySet<string> = new Set([
 const WORKSPACE_SEND_TIMEOUT_MS = 15_000;
 
 /**
+ * Waits between attempts at one workspace message, so a send gets at most two
+ * retries. Mutable so tests can retry without waiting
+ */
+export const workspaceSendRetry: { delaysMs: readonly number[] } = {
+  delaysMs: [1000, 3000],
+};
+
+/**
  * Herald's per-workspace send route config: `HERALD_API_URL` and the worker's
  * `HERALD_WORKFLOW_EMAIL_KEY`, which authorizes that route and nothing else.
  * Null while either is unset
@@ -118,12 +126,92 @@ type WorkspaceMessage = {
 };
 
 /**
+ * Statuses worth another attempt: Herald or its engine was unavailable, or the
+ * same send was still being handed to the engine
+ */
+const isRetryableStatus = (status: number): boolean =>
+  status >= 500 || status === 409;
+
+/**
+ * Post one message to Herald's workspace route, retrying a Herald 5xx, a
+ * `409 send_in_progress`, a network error, or a timeout up to
+ * `workspaceSendRetry.delaysMs.length` times under the same body and so the
+ * same idempotency key (a message without one is never retried), which Herald keeps or releases so a retry never sends
+ * twice. Every answer, first or retried, is judged alike: only a 2xx whose
+ * status shows the message left Herald is a send
+ */
+const postWorkspaceMessage = async (
+  url: string,
+  key: string,
+  body: Record<string, unknown>,
+): Promise<{ sent: true; id?: string } | { sent: false; error: string }> => {
+  // Only a keyed message is retried: without the key Herald cannot tell a
+  // retry from a new message, so a retry could send it twice
+  const delaysMs = body.idempotencyKey ? workspaceSendRetry.delaysMs : [];
+  let lastError = "Herald could not be reached";
+
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    if (attempt > 0)
+      await new Promise((resolve) =>
+        setTimeout(resolve, delaysMs[attempt - 1]),
+      );
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(WORKSPACE_SEND_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // Unreachable or too slow: Herald may still have taken the message, so
+      // the retry asks again under the same key rather than assuming either way
+      lastError = `Herald could not be reached: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      continue;
+    }
+
+    const answer = (await response.json().catch(() => ({}))) as {
+      id?: string | null;
+      status?: string;
+      error?: string;
+    };
+
+    if (!response.ok) {
+      lastError = `Herald responded ${response.status}${answer.error ? `: ${answer.error}` : ""}`;
+      if (isRetryableStatus(response.status)) continue;
+
+      return { sent: false, error: lastError };
+    }
+
+    // A 2xx only means Herald answered: a replayed message that never went
+    // out (`failed`) or an answer with no status is a failed send, never a
+    // success, and asking again would only replay the same answer
+    if (!answer.status || !SENT_STATUSES.has(answer.status))
+      return {
+        sent: false,
+        error: `Herald did not send the message (status ${answer.status ?? "missing"})`,
+      };
+
+    return { sent: true, ...(answer.id ? { id: answer.id } : {}) };
+  }
+
+  return { sent: false, error: lastError };
+};
+
+/**
  * Send an email as a workspace through Herald's
  * `POST /internal/organizations/:organizationId/messages`, one message per
  * recipient with copies on the first only. Each message carries an
  * idempotency key from the run, the step, and the message itself, so a retried
  * step never sends the same message twice, while a loop that runs the step
- * again with another recipient or body still sends.
+ * again with another recipient or body still sends. Each message gets a short
+ * bounded retry on a Herald outage (see `postWorkspaceMessage`).
  * A refusal reads `Herald responded <status>: <reason>`, the same shape the
  * fallback sender check reads
  */
@@ -162,39 +250,13 @@ const sendAsWorkspace = async (
             .digest("hex")}`
         : undefined;
 
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        ...payload,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-      }),
-      signal: AbortSignal.timeout(WORKSPACE_SEND_TIMEOUT_MS),
+    const outcome = await postWorkspaceMessage(url, key, {
+      ...payload,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
     });
+    if (!outcome.sent) return { success: false, error: outcome.error };
 
-    const answer = (await response.json().catch(() => ({}))) as {
-      id?: string | null;
-      status?: string;
-      error?: string;
-    };
-    if (!response.ok)
-      return {
-        success: false,
-        error: `Herald responded ${response.status}${answer.error ? `: ${answer.error}` : ""}`,
-      };
-
-    // A 200 only means Herald answered: a replayed message that never went out
-    // (`failed`) or an answer with no status is a failed send, never a success
-    if (!answer.status || !SENT_STATUSES.has(answer.status))
-      return {
-        success: false,
-        error: `Herald did not send the message (status ${answer.status ?? "missing"})`,
-      };
-
-    messageId = answer.id ?? undefined;
+    messageId = outcome.id;
   }
 
   return { success: true, messageId };
