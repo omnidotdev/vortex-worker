@@ -84,6 +84,7 @@ const makeHarness = ({ rules = [] as (typeof RULE)[] } = {}) => {
   let findWorkflow: (id: string) => Promise<typeof WORKFLOW> = async (id) => ({
     ...WORKFLOW,
     id,
+    organizationId,
   });
 
   const db = {
@@ -344,7 +345,7 @@ describe("routeEvent workflow dispatch", () => {
     // The first rule's run starts, then the second rule's lookup fails
     h.setFindWorkflow(async (id) => {
       if (id === "wf-2") throw new Error("connection terminated");
-      return { ...WORKFLOW, id };
+      return { ...WORKFLOW, id, organizationId: h.organizationId };
     });
 
     await expect(routeEvent(h.event, h.deps)).rejects.toThrow(
@@ -353,7 +354,11 @@ describe("routeEvent workflow dispatch", () => {
     expect(h.runs).toHaveLength(1);
     expect(h.recorded).toHaveLength(1);
 
-    h.setFindWorkflow(async (id) => ({ ...WORKFLOW, id }));
+    h.setFindWorkflow(async (id) => ({
+      ...WORKFLOW,
+      id,
+      organizationId: h.organizationId,
+    }));
     await routeEvent(h.event, h.deps);
 
     expect(h.runs.map((run) => run.engineWorkflowId)).toEqual([

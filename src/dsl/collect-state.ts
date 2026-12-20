@@ -13,10 +13,17 @@
 import { cacheClient } from "lib/cache/client";
 import logger from "lib/logger";
 
+import type { Redis } from "iovalkey";
 import type { OmniEvent } from "../events/types";
 
 export type PendingCollect = {
   workflowRunId: string;
+  /**
+   * Organization of the waiting run. Only that organization's events may fill
+   * or time out this collect; one without it (registered before this field
+   * existed) is never matched and expires with its key
+   */
+  organizationId?: string;
   stepId: string;
   events: Array<{
     name: string;
@@ -54,6 +61,9 @@ export type TimedOutCollect = {
   correlationValue: string;
 };
 
+/** The cache commands collect state uses, injectable for tests */
+type CollectCache = Pick<Redis, "eval" | "sadd" | "smembers">;
+
 /** Key for the SET of active correlation key paths */
 const ACTIVE_KEYS_KEY = "vortex:collect:_keys";
 
@@ -86,10 +96,20 @@ function getByPath(obj: Record<string, unknown>, path: string): unknown {
  * Adds the correlation key path to the active keys index so
  * `matchEvent` can do direct lookups instead of scanning.
  */
-export async function registerCollect(pending: PendingCollect): Promise<void> {
-  if (!cacheClient) {
+export async function registerCollect(
+  pending: PendingCollect,
+  cache: CollectCache | null = cacheClient,
+): Promise<void> {
+  if (!cache) {
     logger.warn("Cache not available, collect step cannot register");
     return;
+  }
+
+  if (!pending.organizationId) {
+    logger.warn("Collect step has no organization, no event can complete it", {
+      workflowRunId: pending.workflowRunId,
+      stepId: pending.stepId,
+    });
   }
 
   const key = collectKey(pending.correlationValue);
@@ -125,7 +145,7 @@ export async function registerCollect(pending: PendingCollect): Promise<void> {
   const ttlMs = pending.timeout - Date.now();
   const ttlSeconds = Math.max(Math.ceil(ttlMs / 1000), 60);
 
-  await cacheClient.eval(
+  await cache.eval(
     script,
     1,
     key,
@@ -136,7 +156,7 @@ export async function registerCollect(pending: PendingCollect): Promise<void> {
   );
 
   // Track the correlation key path for efficient lookups
-  await cacheClient.sadd(ACTIVE_KEYS_KEY, pending.correlationKey);
+  await cache.sadd(ACTIVE_KEYS_KEY, pending.correlationKey);
 
   logger.info("Registered pending collect", {
     workflowRunId: pending.workflowRunId,
@@ -171,6 +191,7 @@ const MATCH_EVENT_SCRIPT = `
   local eventTimestamp = ARGV[5]
   local nowMs = tonumber(ARGV[6])
   local correlationValue = ARGV[7]
+  local organizationId = ARGV[8]
 
   local completed = {}
   local timedOut = {}
@@ -178,8 +199,10 @@ const MATCH_EVENT_SCRIPT = `
   local mutated = false
 
   for _, pending in ipairs(list) do
-    -- Check correlation value
-    if pending.correlationValue ~= correlationValue then
+    -- Check correlation value and organization: another organization's event
+    -- never fills or times out this collect, even with the same value
+    if pending.correlationValue ~= correlationValue or
+       pending.organizationId ~= organizationId then
       table.insert(remaining, pending)
     -- Check timeout
     elseif nowMs > pending.timeout then
@@ -275,14 +298,17 @@ type MatchEventResult = {
  * instead of scanning all keys. Each match is processed atomically
  * via a Lua script to prevent race conditions.
  */
-export async function matchEvent(event: OmniEvent): Promise<MatchEventResult> {
-  if (!cacheClient) return { completed: [], timedOut: [] };
+export async function matchEvent(
+  event: OmniEvent,
+  cache: CollectCache | null = cacheClient,
+): Promise<MatchEventResult> {
+  if (!cache || !event.organizationId) return { completed: [], timedOut: [] };
 
   const allCompleted: CompletedCollect[] = [];
   const allTimedOut: TimedOutCollect[] = [];
 
   // Get all active correlation key paths (e.g., "organizationId", "userId")
-  const activeKeyPaths = await cacheClient.smembers(ACTIVE_KEYS_KEY);
+  const activeKeyPaths = await cache.smembers(ACTIVE_KEYS_KEY);
 
   if (activeKeyPaths.length === 0) return { completed: [], timedOut: [] };
 
@@ -301,7 +327,7 @@ export async function matchEvent(event: OmniEvent): Promise<MatchEventResult> {
     checked.add(key);
 
     try {
-      const resultJson = (await cacheClient.eval(
+      const resultJson = (await cache.eval(
         MATCH_EVENT_SCRIPT,
         1,
         key,
@@ -312,9 +338,15 @@ export async function matchEvent(event: OmniEvent): Promise<MatchEventResult> {
         event.timestamp,
         String(Date.now()),
         correlationValue,
+        event.organizationId,
       )) as string;
 
-      const result = JSON.parse(resultJson) as MatchEventResult;
+      const parsed = JSON.parse(resultJson) as Partial<MatchEventResult>;
+      // Lua's cjson encodes an empty table as `{}`, not `[]`
+      const result: MatchEventResult = {
+        completed: Array.isArray(parsed.completed) ? parsed.completed : [],
+        timedOut: Array.isArray(parsed.timedOut) ? parsed.timedOut : [],
+      };
 
       for (const c of result.completed) {
         logger.info("Collect step completed", {
