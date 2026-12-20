@@ -2,8 +2,14 @@
  * Manage pending collect step state in Valkey.
  *
  * Key patterns:
- * - `vortex:collect:{correlationValue}`: JSON array of pending collects
- * - `vortex:collect:_keys`: SET of active correlation key paths
+ * - `vortex:collect:{organizationId}:{correlationValue}`: JSON array of one
+ *   organization's pending collects (both parts URI-encoded, so neither can
+ *   contain the separator)
+ * - `vortex:collect-index:key-paths`: SET of active correlation key paths,
+ *   outside the namespace any correlation value can reach
+ *
+ * Each organization has its own key per value, so another organization's
+ * registration can never change this one's list or its lifetime
  *
  * When a workflow reaches a collect step, it registers its expected
  * events here and pauses. When incoming events arrive, the router
@@ -65,13 +71,16 @@ export type TimedOutCollect = {
 type CollectCache = Pick<Redis, "eval" | "sadd" | "smembers">;
 
 /** Key for the SET of active correlation key paths */
-const ACTIVE_KEYS_KEY = "vortex:collect:_keys";
+const ACTIVE_KEYS_KEY = "vortex:collect-index:key-paths";
 
 /**
- * Build the cache key for a given correlation value
+ * Build the cache key for one organization's collects on a correlation value
  */
-function collectKey(correlationValue: string): string {
-  return `vortex:collect:${correlationValue}`;
+export function collectKey(
+  organizationId: string,
+  correlationValue: string,
+): string {
+  return `vortex:collect:${encodeURIComponent(organizationId)}:${encodeURIComponent(correlationValue)}`;
 }
 
 /**
@@ -110,9 +119,10 @@ export async function registerCollect(
       workflowRunId: pending.workflowRunId,
       stepId: pending.stepId,
     });
+    return;
   }
 
-  const key = collectKey(pending.correlationValue);
+  const key = collectKey(pending.organizationId, pending.correlationValue);
 
   // Atomically add to the pending list (avoids duplicate registrations)
   const script = `
@@ -135,15 +145,18 @@ export async function registerCollect(
     local pending = cjson.decode(ARGV[1])
     table.insert(filtered, pending)
 
-    -- Set with TTL
-    local ttl = tonumber(ARGV[4])
+    -- Keep the key until the latest collect in it times out, so a shorter
+    -- collect never cuts a longer one's wait short
+    local nowMs = tonumber(ARGV[4])
+    local maxTimeout = 0
+    for _, c in ipairs(filtered) do
+      if c.timeout > maxTimeout then maxTimeout = c.timeout end
+    end
+    local ttl = math.max(math.ceil((maxTimeout - nowMs) / 1000), 60)
     redis.call('SETEX', key, ttl, cjson.encode(filtered))
 
     return 1
   `;
-
-  const ttlMs = pending.timeout - Date.now();
-  const ttlSeconds = Math.max(Math.ceil(ttlMs / 1000), 60);
 
   await cache.eval(
     script,
@@ -152,7 +165,7 @@ export async function registerCollect(
     JSON.stringify(pending),
     pending.workflowRunId,
     pending.stepId,
-    String(ttlSeconds),
+    String(Date.now()),
   );
 
   // Track the correlation key path for efficient lookups
@@ -320,7 +333,7 @@ export async function matchEvent(
     if (value === undefined || value === null) continue;
 
     const correlationValue = String(value);
-    const key = collectKey(correlationValue);
+    const key = collectKey(event.organizationId, correlationValue);
 
     // Avoid checking the same key twice (different paths, same value)
     if (checked.has(key)) continue;
@@ -382,13 +395,14 @@ export async function matchEvent(
  * @knipignore
  */
 export async function removeCollect(
+  organizationId: string,
   correlationValue: string,
   workflowRunId: string,
   stepId: string,
 ): Promise<void> {
   if (!cacheClient) return;
 
-  const key = collectKey(correlationValue);
+  const key = collectKey(organizationId, correlationValue);
 
   const script = `
     local key = KEYS[1]

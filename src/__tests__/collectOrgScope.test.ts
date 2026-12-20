@@ -77,6 +77,14 @@ describe("collect state arguments", () => {
     expect(evals[0]?.at(-1)).toBe("org-b");
   });
 
+  it("does not register a collect without an organization", async () => {
+    const { cache, evals } = recordingCache();
+
+    await registerCollect(pending({ organizationId: undefined }), cache);
+
+    expect(evals).toHaveLength(0);
+  });
+
   it("matches nothing for an event without an organization", async () => {
     const { cache, evals } = recordingCache();
 
