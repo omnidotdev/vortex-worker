@@ -8,8 +8,9 @@
  * `subscription_delivery_attempt` row (outcome, HTTP status, attempt number,
  * timings, error class; never the request body, headers, or secret). A failed attempt is retried with capped,
  * jittered exponential backoff up to a bounded number of attempts, then the
- * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line
- * and a Sentry event. A delivery that cannot be recorded fails the event
+ * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line,
+ * a Sentry event (when `SENTRY_DSN` is set), and an operator alert email
+ * through Herald, at most one an hour per subscription. A delivery that cannot be recorded fails the event
  * (logged, then thrown) so the router retries the event instead of sending
  * it untracked.
  *
@@ -26,12 +27,15 @@ import {
 import { and, asc, eq, inArray, lte } from "drizzle-orm";
 import jsonata from "jsonata";
 
+import { opsAlert } from "lib/alerts/opsAlert";
 import { openTargetUrl } from "lib/crypto/targetUrl";
+import { toHeaderLine } from "lib/emailSafety";
 import logger from "lib/logger";
 import Sentry from "lib/sentry";
 import { OutboundRequestBlockedError, guardedFetch } from "lib/ssrf";
 
 import type { EventSubscription } from "db/schema";
+import type { OpsAlert, OpsAlertOutcome } from "lib/alerts/opsAlert";
 import type { OmniEvent } from "./types";
 
 /** Per-attempt HTTP timeout */
@@ -192,6 +196,8 @@ export type DeliveryDeps = {
   send: typeof guardedFetch;
   now: () => Date;
   random: () => number;
+  /** Operator alert channel (Herald email); the env-configured one by default */
+  alert?: (alert: OpsAlert) => Promise<OpsAlertOutcome>;
 };
 
 /** Typed error for HTTP delivery failures with status code */
@@ -561,18 +567,29 @@ const attemptDelivery = async (
   };
 };
 
-/** Report a delivery that will not be attempted again */
-const surfaceFinalFailure = (details: {
-  deliveryId: string;
-  subscriptionId: string;
-  subscriptionName?: string;
-  eventId: string;
-  eventType: string;
-  attempts: number;
-  httpStatus: number | null;
-  errorClass: DeliveryErrorClass;
-  error: string;
-}): void => {
+/** Longest subscription name put in an alert subject */
+const ALERT_NAME_LENGTH = 80;
+
+/**
+ * Report a delivery that will not be attempted again. The operator alert is
+ * keyed by subscription, so a receiver that keeps failing sends one email an
+ * hour, not one per event; it is sent in the background and never throws
+ */
+const surfaceFinalFailure = (
+  deps: DeliveryDeps,
+  details: {
+    deliveryId: string;
+    subscriptionId: string;
+    subscriptionName?: string;
+    organizationId: string;
+    eventId: string;
+    eventType: string;
+    attempts: number;
+    httpStatus: number | null;
+    errorClass: DeliveryErrorClass;
+    error: string;
+  },
+): void => {
   logger.error("Subscription delivery dead-lettered", details);
   Sentry.captureMessage("Subscription delivery dead-lettered", {
     level: "error",
@@ -589,6 +606,27 @@ const surfaceFinalFailure = (details: {
       attempts: details.attempts,
       httpStatus: details.httpStatus,
     },
+  });
+
+  // A tenant names its subscription, so its name is flattened to one short
+  // line before it goes into a subject
+  const name = toHeaderLine(
+    details.subscriptionName ?? details.subscriptionId,
+  ).slice(0, ALERT_NAME_LENGTH);
+
+  void (deps.alert ?? opsAlert)({
+    key: `delivery-dlq:${details.subscriptionId}`,
+    subject: `Vortex gave up delivering ${details.eventType} to ${name}`,
+    lines: [
+      `Vortex stopped retrying a delivery after ${details.attempts} attempt${details.attempts === 1 ? "" : "s"}: ${details.error} (${details.errorClass}). The receiver never got this event.`,
+      "Further give-ups for this subscription within the hour are not emailed; the subscription's deliveries list them all.",
+      "",
+      `Subscription: ${name} (${details.subscriptionId})`,
+      `Workspace: ${details.organizationId}`,
+      `Event: ${details.eventType} ${details.eventId}`,
+      `Delivery: ${details.deliveryId}`,
+      `HTTP status: ${details.httpStatus ?? "none"}`,
+    ],
   });
 };
 
@@ -690,10 +728,11 @@ const runAttempt = async (
         completedAt: result.finishedAt,
       }),
     );
-    surfaceFinalFailure({
+    surfaceFinalFailure(deps, {
       deliveryId: delivery.id,
       subscriptionId: subscription.id,
       subscriptionName: subscription.name,
+      organizationId: delivery.organizationId,
       eventId: delivery.eventId,
       eventType: delivery.eventType,
       attempts: attempt,
@@ -1039,9 +1078,10 @@ const processDueDeliveries = async (
               completedAt: deps.now().toISOString(),
             }),
           );
-          surfaceFinalFailure({
+          surfaceFinalFailure(deps, {
             ...context,
             subscriptionName: subscription.name,
+            organizationId: delivery.organizationId,
             attempts: delivery.attempts,
             httpStatus: null,
             errorClass: "payload",

@@ -202,6 +202,12 @@ export function optionalEnvWarnings(
     warnings.push(
       "HERALD_WORKFLOW_EMAIL_KEY not set, workspace email from workflows disabled",
     );
+  // Operator inbox for delivery give-ups, emailed through Herald with
+  // HERALD_API_KEY from ALERT_EMAIL_FROM; without it a give-up is only logged
+  if (!env.ALERT_EMAIL_TO)
+    warnings.push(
+      "ALERT_EMAIL_TO not set, delivery give-up alert emails disabled",
+    );
   // vortex-api seals subscription target URLs with this key; without it a
   // sealed target cannot be opened and its deliveries fail (class `target`)
   if (!env.ENCRYPTION_KEY)

@@ -23,6 +23,7 @@ const configured = {
   VORTEX_API_KEY: "lookup-key",
   ENCRYPTION_KEY: "key",
   HERALD_WORKFLOW_EMAIL_KEY: "workflow-email-key",
+  ALERT_EMAIL_TO: "ops@example.com",
 };
 
 describe("optionalEnvWarnings", () => {
@@ -39,6 +40,12 @@ describe("optionalEnvWarnings", () => {
       optionalEnvWarnings({ ...configured, HERALD_WORKFLOW_EMAIL_KEY: "" }),
     ).toEqual([
       "HERALD_WORKFLOW_EMAIL_KEY not set, workspace email from workflows disabled",
+    ]);
+  });
+
+  test("warns that give-up alerts are off without ALERT_EMAIL_TO", () => {
+    expect(optionalEnvWarnings({ ...configured, ALERT_EMAIL_TO: "" })).toEqual([
+      "ALERT_EMAIL_TO not set, delivery give-up alert emails disabled",
     ]);
   });
 
