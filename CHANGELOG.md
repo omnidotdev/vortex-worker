@@ -1,5 +1,43 @@
 # @omnidotdev/vortex-worker
 
+## 0.3.0
+
+### Minor Changes
+
+- [#96](https://github.com/omnidotdev/vortex-worker/pull/96) [`e8722c9`](https://github.com/omnidotdev/vortex-worker/commit/e8722c937690c64695e9d2e4a5682390676d23f6) Thanks [@coopbri](https://github.com/coopbri)! - Email steps accept a `fallbackFrom` sender. When Herald refuses the step's sender address, for example because its domain is not verified yet, the email is sent once more from the fallback sender instead of failing.
+
+- [#93](https://github.com/omnidotdev/vortex-worker/pull/93) [`ba4c319`](https://github.com/omnidotdev/vortex-worker/commit/ba4c319d8e4b2c8497da9c3a5ada122c8acd4aa0) Thanks [@coopbri](https://github.com/coopbri)! - Email steps accept a `replyTo` address, so replies to a workflow email can go to a different inbox than the sender.
+
+- [#94](https://github.com/omnidotdev/vortex-worker/pull/94) [`0a4036f`](https://github.com/omnidotdev/vortex-worker/commit/0a4036f10939bec0c82ee335bfad90167ccff0a3) Thanks [@coopbri](https://github.com/coopbri)! - HTML email steps now escape every template value they insert into the body, so data from an event shows as text instead of being read as HTML; a step whose body is complete HTML it built itself opts out with `trustedHtml: true`. Email subjects are kept to one line, and an address containing a line break is refused.
+
+- [#103](https://github.com/omnidotdev/vortex-worker/pull/103) [`260e7b6`](https://github.com/omnidotdev/vortex-worker/commit/260e7b669544bbf5d261aa4d78870ebc5ecf7bdf) Thanks [@coopbri](https://github.com/coopbri)! - Email steps outside the Omni platform workspace now send from the workspace's own verified Herald domain and count against the workspace's own Herald plan. A step that sets attachments now fails, since attachments were never sent.
+
+### Patch Changes
+
+- [#90](https://github.com/omnidotdev/vortex-worker/pull/90) [`6396e9b`](https://github.com/omnidotdev/vortex-worker/commit/6396e9bc5d0f11bd93444fcd5660a130efdd218a) Thanks [@coopbri](https://github.com/coopbri)! - Platform system workflows can now read `BIFROST_API_URL` and `BIFROST_JOBS_KEY`, so a scheduled workflow can call Bifrost's job endpoints (the staff reminder digest).
+
+- [#101](https://github.com/omnidotdev/vortex-worker/pull/101) [`f76e199`](https://github.com/omnidotdev/vortex-worker/commit/f76e19963ee86cc8e0e69f295d9bf1801f0a0189) Thanks [@coopbri](https://github.com/coopbri)! - A run cancelled while its steps are still running now stays cancelled instead of being marked completed or failed when they finish.
+
+- [#95](https://github.com/omnidotdev/vortex-worker/pull/95) [`31633e1`](https://github.com/omnidotdev/vortex-worker/commit/31633e1c46e5aa08765278c825a2d65ab676aed5) Thanks [@coopbri](https://github.com/coopbri)! - A code step whose sandbox cannot start now fails right away with a clear error instead of running until its timeout.
+
+- [#99](https://github.com/omnidotdev/vortex-worker/pull/99) [`d1e6b4e`](https://github.com/omnidotdev/vortex-worker/commit/d1e6b4e67a7c1b288f6823f5a42405693368b03e) Thanks [@coopbri](https://github.com/coopbri)! - A collect step in a run with no workspace, or with a correlation value that is not valid text, now fails instead of waiting forever, and such a value in an incoming event no longer stops the event from completing other collect steps.
+
+- [#101](https://github.com/omnidotdev/vortex-worker/pull/101) [`f76e199`](https://github.com/omnidotdev/vortex-worker/commit/f76e19963ee86cc8e0e69f295d9bf1801f0a0189) Thanks [@coopbri](https://github.com/coopbri)! - A collect step now pauses its run until its events arrive or it times out, then continues from the next step, and a collect inside a loop or other block fails instead of skipping the wait.
+
+- [#104](https://github.com/omnidotdev/vortex-worker/pull/104) [`4bca1a6`](https://github.com/omnidotdev/vortex-worker/commit/4bca1a64ff149d7804460f9aa31d0de2a7d2c1c8) Thanks [@coopbri](https://github.com/coopbri)! - When Vortex gives up on a subscription delivery, the worker now emails an alert through Herald, at most once an hour per subscription. Set `ALERT_EMAIL_TO` and `ALERT_EMAIL_FROM` to turn it on.
+
+- [#92](https://github.com/omnidotdev/vortex-worker/pull/92) [`52be651`](https://github.com/omnidotdev/vortex-worker/commit/52be6519f0b204a0fa75319982e8842dfea73086) Thanks [@coopbri](https://github.com/coopbri)! - `INTERNAL_API_SECRET` can be rotated without refused event pushes: set the optional `INTERNAL_API_SECRET_PREVIOUS` to the value being retired and the worker accepts both until you unset it.
+
+- [#98](https://github.com/omnidotdev/vortex-worker/pull/98) [`ab291d8`](https://github.com/omnidotdev/vortex-worker/commit/ab291d8a88ecf0b6f6ae6c17739279155db045dc) Thanks [@coopbri](https://github.com/coopbri)! - Events now only start workflows, use event schemas and resume waiting collect steps within their own workspace.
+
+- [#100](https://github.com/omnidotdev/vortex-worker/pull/100) [`fe22e9f`](https://github.com/omnidotdev/vortex-worker/commit/fe22e9f2245af2fe7a23996bbb5af8b91e44c159) Thanks [@coopbri](https://github.com/coopbri)! - Workflows outside the Omni platform workspace can no longer run the internal email render plugin.
+
+- [#92](https://github.com/omnidotdev/vortex-worker/pull/92) [`52be651`](https://github.com/omnidotdev/vortex-worker/commit/52be6519f0b204a0fa75319982e8842dfea73086) Thanks [@coopbri](https://github.com/coopbri)! - Run history no longer stores credentials. A failed run or step stores its error with Authorization values, auth tokens, and any value of a worker secret redacted, and step results redact a worker secret even under a plain input name. A step of an unknown type now fails with `Unknown step type "<type>" in step "<id>"` instead of an error that repeated the whole step.
+
+- [#101](https://github.com/omnidotdev/vortex-worker/pull/101) [`f76e199`](https://github.com/omnidotdev/vortex-worker/commit/f76e19963ee86cc8e0e69f295d9bf1801f0a0189) Thanks [@coopbri](https://github.com/coopbri)! - A step duration with a unit other than ms, s, m, or h, such as `1d`, now fails the step instead of running as 1 second.
+
+- [#102](https://github.com/omnidotdev/vortex-worker/pull/102) [`5593be8`](https://github.com/omnidotdev/vortex-worker/commit/5593be8e7fae3e2101182fe8fdfbf3aad119701d) Thanks [@coopbri](https://github.com/coopbri)! - Email steps in workflows outside the Omni platform workspace now fail with a clear error instead of sending from Omni's own sender. They will send from the workspace's own verified Herald domain once that is available.
+
 ## 0.2.0
 
 ### Minor Changes
