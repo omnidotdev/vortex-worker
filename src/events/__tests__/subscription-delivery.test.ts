@@ -24,6 +24,7 @@ import {
 import { sealLikeApi } from "./sealLikeApi";
 
 import type { EventSubscription } from "db/schema";
+import type { OpsAlert } from "lib/alerts/opsAlert";
 import type {
   DeliveryDeps,
   DeliveryRecord,
@@ -87,6 +88,7 @@ const makeHarness = (responses: Array<number | Error>) => {
   const deliveries = new Map<string, Record<string, unknown>>();
   const attempts: Record<string, unknown>[] = [];
   const requests: Captured[] = [];
+  const alerts: OpsAlert[] = [];
   const subscriptions = new Map<string, EventSubscription>();
   let clock = new Date("2026-11-30T00:00:00.000Z").getTime();
   let nextId = 0;
@@ -155,6 +157,10 @@ const makeHarness = (responses: Array<number | Error>) => {
     send,
     now: () => new Date(clock),
     random: () => 0.5,
+    alert: async (alert) => {
+      alerts.push(alert);
+      return "sent";
+    },
   };
 
   return {
@@ -162,6 +168,7 @@ const makeHarness = (responses: Array<number | Error>) => {
     deliveries,
     attempts,
     requests,
+    alerts,
     subscriptions,
     advance: (ms: number) => {
       clock += ms;
@@ -249,6 +256,7 @@ describe("deliverToSubscriptions", () => {
         errorClass: null,
       }),
     ]);
+    expect(h.alerts).toHaveLength(0);
   });
 
   it("never stores the request body, headers, or secret", async () => {
@@ -309,6 +317,8 @@ describe("deliverToSubscriptions", () => {
     await processDueDeliveries(h.deps);
     expect(row).toMatchObject({ status: "queued", attempts: 2 });
     expect(row?.nextRetryAt).toBe("2026-11-30T00:00:03.000Z");
+    // A retry still to come is not a give-up
+    expect(h.alerts).toHaveLength(0);
 
     h.advance(2_000);
     await processDueDeliveries(h.deps);
@@ -319,6 +329,21 @@ describe("deliverToSubscriptions", () => {
       errorClass: "http_5xx",
       nextRetryAt: null,
     });
+
+    // The give-up reaches the operators, keyed by subscription
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toMatchObject({
+      key: `delivery-dlq:${sub.id}`,
+      subject: `Vortex gave up delivering gatekeeper.user.deleted to ${sub.name}`,
+    });
+    const body = h.alerts[0]!.lines.join("\n");
+    expect(body).toContain("after 3 attempts: HTTP 500 (http_5xx)");
+    expect(body).toContain(`Workspace: ${ORG}`);
+    expect(body).toContain("HTTP status: 500");
+    // Never the target, its secret, or the payload
+    expect(body).not.toContain(sub.targetUrl);
+    expect(body).not.toContain("test-secret");
+    expect(body).not.toContain("0d0eacd3-19e0-4d16-9a3b-0085266f3cdc");
 
     h.advance(3_600_000);
     await processDueDeliveries(h.deps);
@@ -339,6 +364,27 @@ describe("deliverToSubscriptions", () => {
     await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
     const [row] = [...h.deliveries.values()];
     expect(row).toMatchObject({ status: "dlq", errorClass: "blocked" });
+    expect(h.alerts.map((alert) => alert.key)).toEqual([
+      `delivery-dlq:${makeSubscription().id}`,
+    ]);
+  });
+
+  it("flattens a tenant-chosen subscription name before it goes into an alert subject", async () => {
+    const h = makeHarness([
+      new OutboundRequestBlockedError("blocked", "internal"),
+    ]);
+    await deliverToSubscriptions(
+      makeEvent(),
+      [
+        makeSubscription({
+          name: `orders\r\nBcc: x@example.com${"a".repeat(200)}`,
+        }),
+      ],
+      h.deps,
+    );
+    const subject = h.alerts[0]!.subject;
+    expect(subject).not.toMatch(/[\r\n]/);
+    expect(subject.length).toBeLessThan(200);
   });
 
   it("dead-letters a transform failure without sending", async () => {
@@ -352,6 +398,8 @@ describe("deliverToSubscriptions", () => {
     const [row] = [...h.deliveries.values()];
     expect(row).toMatchObject({ status: "dlq", errorClass: "payload" });
     expect(String(row?.error)).not.toContain("boom");
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]!.lines.join("\n")).not.toContain("boom");
   });
 
   it("fails the event instead of sending untracked when a delivery cannot be recorded", async () => {
