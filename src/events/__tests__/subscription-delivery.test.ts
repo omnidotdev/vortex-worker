@@ -843,7 +843,9 @@ describe("account and workspace deletions", () => {
       await poll(h, 18);
       const [row] = [...h.deliveries.values()];
       expect(row?.status).toBe("queued");
-      expect(h.alerts).toHaveLength(0);
+      expect(h.alerts.map((alert) => alert.key)).toEqual([
+        `deletion-delivery-failing:${ORG}`,
+      ]);
 
       // Back up: the next hourly attempt lands, for the same event
       h.deps.send = (async () =>
@@ -902,6 +904,76 @@ describe("account and workspace deletions", () => {
         .filter((r) => r.subscriptionId === "down")
         .every((r) => r.status === "queued"),
     ).toBe(true);
+  });
+
+  it("emails once while still failing after about 20 minutes, then once on giving up", async () => {
+    for (const random of [0, 0.5, 1]) {
+      const h = makeHarness(Array(200).fill(401));
+      h.deps.random = () => random;
+      const sub = makeSubscription(policy);
+      h.subscriptions.set(sub.id, sub);
+      await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+      await poll(h, 0.25);
+      expect(h.alerts).toHaveLength(0);
+
+      await poll(h, 0.25);
+      expect(h.alerts.map((alert) => alert.key)).toEqual([
+        `deletion-delivery-failing:${ORG}`,
+      ]);
+      expect(h.alerts[0]?.subject).toBe(
+        "Vortex is still failing to deliver a deletion to synapse-idp-user-deleted",
+      );
+      const text = [h.alerts[0]!.subject, ...h.alerts[0]!.lines].join("\n");
+      expect(text).toContain("(5 attempts): HTTP 401 (http_4xx)");
+      expect(text).toContain("webhook secret does not match");
+      for (const secret of [
+        ORG,
+        sub.id,
+        makeEvent().id,
+        ...h.deliveries.keys(),
+        "0d0eacd3-19e0-4d16-9a3b-0085266f3cdc",
+        "test-secret",
+        "api.synapse.example",
+      ])
+        expect(text).not.toContain(secret);
+
+      await poll(h, 48);
+      expect(h.alerts.map((alert) => alert.key)).toEqual([
+        `deletion-delivery-failing:${ORG}`,
+        `deletion-delivery-dlq:${ORG}`,
+      ]);
+    }
+  });
+
+  it("does not email early when it recovers sooner, or for any other event", async () => {
+    const recovers = makeHarness([503, 503, 503, 503, 200]);
+    const other = makeHarness(Array(200).fill(503));
+    for (const [h, type] of [
+      [recovers, "gatekeeper.user.deleted"],
+      [other, "gatekeeper.user.updated"],
+    ] as const) {
+      const sub = makeSubscription(policy);
+      h.subscriptions.set(sub.id, sub);
+      await deliverToSubscriptions(makeEvent({ type }), [sub], h.deps);
+      await poll(h, 2);
+      expect(h.alerts).toHaveLength(0);
+    }
+  });
+
+  it("does not email early under a policy that gives up sooner", async () => {
+    const h = makeHarness(Array(200).fill(503));
+    const sub = makeSubscription({
+      maxRetries: 5,
+      initialBackoffMs: 1_000,
+      backoffMultiplier: 2,
+    });
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    await poll(h, 2);
+    expect(h.alerts.map((alert) => alert.key)).toEqual([
+      `deletion-delivery-dlq:${ORG}`,
+    ]);
   });
 
   it("alerts under one key for every receiver, with no id or payload", async () => {
