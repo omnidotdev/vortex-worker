@@ -10,7 +10,8 @@
  * jittered exponential backoff up to a bounded number of attempts, then the
  * delivery is dead-lettered (`status = dlq`) and surfaced as an error log line,
  * a Sentry event (when `SENTRY_DSN` is set), and an operator alert email
- * through Herald, at most one an hour per subscription. A delivery that cannot be recorded fails the event
+ * through Herald, at most one an hour per subscription (per organization for
+ * account and workspace deletions). A delivery that cannot be recorded fails the event
  * (logged, then thrown) so the router retries the event instead of sending
  * it untracked.
  *
@@ -44,6 +45,16 @@ const ATTEMPT_TIMEOUT_MS = 10_000;
 const TRANSFORM_TIMEOUT_MS = 5_000;
 /** Hard ceiling on attempts per delivery, whatever the subscription asks */
 export const MAX_ATTEMPTS_CAP = 10;
+/**
+ * Account and workspace deletions. A receiver that never gets one keeps a
+ * deleted customer's data, so these may be retried for about a day
+ */
+const DELETION_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "gatekeeper.user.deleted",
+  "gatekeeper.organization.deleted",
+]);
+/** Ceiling on attempts for a deletion: at one an hour, about a day */
+export const DELETION_MAX_ATTEMPTS_CAP = 30;
 /** Backoff floor and ceiling */
 const MIN_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60 * 60 * 1000;
@@ -311,13 +322,19 @@ export const buildSignatureHeaders = async (
 };
 
 /**
- * Total attempts allowed for a subscription: the first attempt plus
- * `maxRetries` retries, clamped to [1, MAX_ATTEMPTS_CAP]
+ * Total attempts allowed for an event to a subscription: the first attempt plus
+ * `maxRetries` retries, clamped to [1, MAX_ATTEMPTS_CAP], or to
+ * [1, DELETION_MAX_ATTEMPTS_CAP] for an account or workspace deletion
  */
-export const maxAttemptsFor = (subscription: { maxRetries: number }): number =>
+export const maxAttemptsFor = (
+  subscription: { maxRetries: number },
+  eventType: string,
+): number =>
   Math.min(
     Math.max(Math.trunc(subscription.maxRetries) + 1, 1),
-    MAX_ATTEMPTS_CAP,
+    DELETION_EVENT_TYPES.has(eventType)
+      ? DELETION_MAX_ATTEMPTS_CAP
+      : MAX_ATTEMPTS_CAP,
   );
 
 /**
@@ -573,7 +590,11 @@ const ALERT_NAME_LENGTH = 80;
 /**
  * Report a delivery that will not be attempted again. The operator alert is
  * keyed by subscription, so a receiver that keeps failing sends one email an
- * hour, not one per event; it is sent in the background and never throws
+ * hour, not one per event; it is sent in the background and never throws.
+ * Deletions share one key per subscribing organization, since an outage on
+ * Vortex's own side parks one for every product at once, and a tenant's own
+ * event of the same type must not use up the platform's email. Their email names
+ * the subscription but no account, workspace, event or delivery id
  */
 const surfaceFinalFailure = (
   deps: DeliveryDeps,
@@ -614,11 +635,26 @@ const surfaceFinalFailure = (
     details.subscriptionName ?? details.subscriptionId,
   ).slice(0, ALERT_NAME_LENGTH);
 
+  const attempts = `${details.attempts} attempt${details.attempts === 1 ? "" : "s"}`;
+
+  if (DELETION_EVENT_TYPES.has(details.eventType)) {
+    void (deps.alert ?? opsAlert)({
+      key: `deletion-delivery-dlq:${details.organizationId}`,
+      subject: `Vortex gave up delivering a deletion to ${name}`,
+      lines: [
+        `Vortex stopped retrying ${details.eventType} after ${attempts}: ${details.error} (${details.errorClass}). The receiver may still hold data it should have deleted.`,
+        "Fix the receiver, then redeliver every parked deletion (subscription_delivery rows with status dlq) through POST /internal/subscriptions/:id/redeliver.",
+        "Other deletions parked within the hour, to this or any other receiver, are not emailed.",
+      ],
+    });
+    return;
+  }
+
   void (deps.alert ?? opsAlert)({
     key: `delivery-dlq:${details.subscriptionId}`,
     subject: `Vortex gave up delivering ${details.eventType} to ${name}`,
     lines: [
-      `Vortex stopped retrying a delivery after ${details.attempts} attempt${details.attempts === 1 ? "" : "s"}: ${details.error} (${details.errorClass}). The receiver never got this event.`,
+      `Vortex stopped retrying a delivery after ${attempts}: ${details.error} (${details.errorClass}). The receiver never got this event.`,
       "Further give-ups for this subscription within the hour are not emailed; the subscription's deliveries list them all.",
       "",
       `Subscription: ${name} (${details.subscriptionId})`,
@@ -713,7 +749,7 @@ const runAttempt = async (
 
   const final =
     PERMANENT_ERROR_CLASSES.has(result.errorClass) ||
-    attempt >= maxAttemptsFor(subscription);
+    attempt >= maxAttemptsFor(subscription, delivery.eventType);
 
   if (final) {
     await recordSafely("delivery", context, () =>

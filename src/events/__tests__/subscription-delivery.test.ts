@@ -10,6 +10,7 @@ import { Pool } from "pg";
 
 import { OutboundRequestBlockedError } from "lib/ssrf";
 import {
+  DELETION_MAX_ATTEMPTS_CAP,
   DeliveryRecordError,
   MAX_ATTEMPTS_CAP,
   backoffDelayMs,
@@ -299,7 +300,11 @@ describe("deliverToSubscriptions", () => {
     const h = makeHarness([503, 503, 500]);
     const sub = makeSubscription({ maxRetries: 2 });
     h.subscriptions.set(sub.id, sub);
-    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+    await deliverToSubscriptions(
+      makeEvent({ type: "gatekeeper.user.updated" }),
+      [sub],
+      h.deps,
+    );
 
     const [row] = [...h.deliveries.values()];
     expect(row).toMatchObject({
@@ -334,7 +339,7 @@ describe("deliverToSubscriptions", () => {
     expect(h.alerts).toHaveLength(1);
     expect(h.alerts[0]).toMatchObject({
       key: `delivery-dlq:${sub.id}`,
-      subject: `Vortex gave up delivering gatekeeper.user.deleted to ${sub.name}`,
+      subject: `Vortex gave up delivering gatekeeper.user.updated to ${sub.name}`,
     });
     const body = h.alerts[0]!.lines.join("\n");
     expect(body).toContain("after 3 attempts: HTTP 500 (http_5xx)");
@@ -361,7 +366,11 @@ describe("deliverToSubscriptions", () => {
     const h = makeHarness([
       new OutboundRequestBlockedError("blocked", "internal"),
     ]);
-    await deliverToSubscriptions(makeEvent(), [makeSubscription()], h.deps);
+    await deliverToSubscriptions(
+      makeEvent({ type: "gatekeeper.user.updated" }),
+      [makeSubscription()],
+      h.deps,
+    );
     const [row] = [...h.deliveries.values()];
     expect(row).toMatchObject({ status: "dlq", errorClass: "blocked" });
     expect(h.alerts.map((alert) => alert.key)).toEqual([
@@ -751,10 +760,27 @@ describe("sealed targets", () => {
 
 describe("retry policy", () => {
   it("bounds total attempts", () => {
-    expect(maxAttemptsFor({ maxRetries: 0 })).toBe(1);
-    expect(maxAttemptsFor({ maxRetries: 5 })).toBe(6);
-    expect(maxAttemptsFor({ maxRetries: 1000 })).toBe(MAX_ATTEMPTS_CAP);
-    expect(maxAttemptsFor({ maxRetries: -3 })).toBe(1);
+    const type = "halo.order.created";
+    expect(maxAttemptsFor({ maxRetries: 0 }, type)).toBe(1);
+    expect(maxAttemptsFor({ maxRetries: 5 }, type)).toBe(6);
+    expect(maxAttemptsFor({ maxRetries: 1000 }, type)).toBe(MAX_ATTEMPTS_CAP);
+    expect(maxAttemptsFor({ maxRetries: -3 }, type)).toBe(1);
+  });
+
+  it("allows more attempts for account and workspace deletions only", () => {
+    for (const type of [
+      "gatekeeper.user.deleted",
+      "gatekeeper.organization.deleted",
+    ]) {
+      expect(maxAttemptsFor({ maxRetries: 5 }, type)).toBe(6);
+      expect(maxAttemptsFor({ maxRetries: 28 }, type)).toBe(29);
+      expect(maxAttemptsFor({ maxRetries: 1000 }, type)).toBe(
+        DELETION_MAX_ATTEMPTS_CAP,
+      );
+    }
+    expect(maxAttemptsFor({ maxRetries: 28 }, "gatekeeper.user.updated")).toBe(
+      MAX_ATTEMPTS_CAP,
+    );
   });
 
   it("backs off exponentially with a floor, a cap, and jitter", () => {
@@ -767,6 +793,160 @@ describe("retry policy", () => {
     expect(backoffDelayMs(1, { ...sub, initialBackoffMs: 0 }, mid)).toBe(1000);
     expect(backoffDelayMs(2, sub, () => 0)).toBe(1600);
     expect(backoffDelayMs(2, sub, () => 1)).toBe(2400);
+  });
+});
+
+describe("account and workspace deletions", () => {
+  /** The policy vortex-api gives every deletion subscription */
+  const policy = {
+    maxRetries: 28,
+    initialBackoffMs: 5_000,
+    backoffMultiplier: 6,
+  };
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+
+  /**
+   * Run the poller every minute for `hours`, dropping everything held in
+   * memory between passes the way a restarted worker does
+   */
+  const poll = async (h: ReturnType<typeof makeHarness>, hours: number) => {
+    for (let i = 0; i < hours * 60; i++) {
+      h.advance(MINUTE);
+      await processDueDeliveries({ ...h.deps });
+    }
+  };
+
+  it("clears a short blip in seconds", async () => {
+    const h = makeHarness([503, 200]);
+    const sub = makeSubscription(policy);
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+    h.advance(5_000);
+    await processDueDeliveries(h.deps);
+
+    expect([...h.deliveries.values()][0]).toMatchObject({
+      status: "delivered",
+      attempts: 2,
+    });
+  });
+
+  it("outlasts an 18 hour outage, whatever the jitter", async () => {
+    for (const random of [0, 0.5, 1]) {
+      const h = makeHarness(Array(200).fill(503));
+      h.deps.random = () => random;
+      const sub = makeSubscription(policy);
+      h.subscriptions.set(sub.id, sub);
+      await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+      await poll(h, 18);
+      const [row] = [...h.deliveries.values()];
+      expect(row?.status).toBe("queued");
+      expect(h.alerts).toHaveLength(0);
+
+      // Back up: the next hourly attempt lands, for the same event
+      h.deps.send = (async () =>
+        new Response("{}", { status: 200 })) as DeliveryDeps["send"];
+      await poll(h, 1.1);
+      expect(row?.status).toBe("delivered");
+    }
+  });
+
+  it("makes at most 29 attempts, about one an hour once it backs off", async () => {
+    const h = makeHarness(Array(200).fill(503));
+    const sub = makeSubscription(policy);
+    h.subscriptions.set(sub.id, sub);
+    await deliverToSubscriptions(makeEvent(), [sub], h.deps);
+
+    await poll(h, 48);
+
+    expect([...h.deliveries.values()][0]).toMatchObject({
+      status: "dlq",
+      attempts: 29,
+    });
+    expect(h.requests).toHaveLength(29);
+    const starts = h.attempts.map((a) => Date.parse(String(a.startedAt)));
+    for (let i = 5; i < starts.length; i++)
+      expect(starts[i]! - starts[i - 1]!).toBeGreaterThanOrEqual(HOUR);
+  });
+
+  it("a failing receiver leaves the other receivers' deliveries alone", async () => {
+    const h = makeHarness([]);
+    const down = makeSubscription({
+      ...policy,
+      id: "down",
+      targetUrl: "https://down.example/webhooks/idp",
+    });
+    const up = makeSubscription({ ...policy, id: "up" });
+    h.subscriptions.set(down.id, down).set(up.id, up);
+    h.deps.send = (async (url: string | URL) =>
+      new Response("{}", {
+        status: String(url).includes("down") ? 503 : 200,
+      })) as DeliveryDeps["send"];
+
+    for (let i = 0; i < 30; i++)
+      await deliverToSubscriptions(
+        makeEvent({ id: `event-${i}` }),
+        [down, up],
+        h.deps,
+      );
+    await poll(h, 3);
+
+    const rows = [...h.deliveries.values()];
+    expect(
+      rows.filter((r) => r.subscriptionId === "up").map((r) => r.attempts),
+    ).toEqual(Array(30).fill(1));
+    expect(
+      rows
+        .filter((r) => r.subscriptionId === "down")
+        .every((r) => r.status === "queued"),
+    ).toBe(true);
+  });
+
+  it("alerts under one key for every receiver, with no id or payload", async () => {
+    const h = makeHarness([500, 500]);
+    const subs = ["user", "organization"].map((kind) =>
+      makeSubscription({
+        id: `${kind}-subscription-id`,
+        name: `synapse-idp-${kind}-deleted`,
+        maxRetries: 0,
+      }),
+    );
+    for (const sub of subs) h.subscriptions.set(sub.id, sub);
+    const events = [
+      makeEvent(),
+      makeEvent({
+        id: "event-organization",
+        type: "gatekeeper.organization.deleted",
+        data: { organizationId: "deleted-workspace-id" },
+      }),
+    ];
+    for (const [i, sub] of subs.entries())
+      await deliverToSubscriptions(events[i]!, [sub], h.deps);
+
+    expect(h.alerts.map((alert) => alert.key)).toEqual([
+      `deletion-delivery-dlq:${ORG}`,
+      `deletion-delivery-dlq:${ORG}`,
+    ]);
+    expect(h.alerts[0]?.subject).toBe(
+      "Vortex gave up delivering a deletion to synapse-idp-user-deleted",
+    );
+    const text = h.alerts
+      .flatMap((alert) => [alert.subject, ...alert.lines])
+      .join("\n");
+    expect(text).toContain("after 1 attempt: HTTP 500 (http_5xx)");
+    for (const secret of [
+      ORG,
+      ...subs.map((sub) => sub.id),
+      ...events.map((event) => event.id),
+      ...h.deliveries.keys(),
+      "0d0eacd3-19e0-4d16-9a3b-0085266f3cdc",
+      "deleted-workspace-id",
+      "test-secret",
+      "api.synapse.example",
+    ])
+      expect(text).not.toContain(secret);
   });
 });
 
