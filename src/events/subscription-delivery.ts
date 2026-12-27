@@ -55,6 +55,12 @@ const DELETION_EVENT_TYPES: ReadonlySet<string> = new Set([
 ]);
 /** Ceiling on attempts for a deletion: at one an hour, about a day */
 export const DELETION_MAX_ATTEMPTS_CAP = 30;
+/**
+ * How long a deletion may keep failing before operators hear about it. Long
+ * enough for a restart or a deploy to pass, and far sooner than giving up, so a
+ * wrong signing secret is not first noticed a day later
+ */
+const DELETION_FAILING_ALERT_MS = 20 * 60 * 1000;
 /** Backoff floor and ceiling */
 const MIN_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60 * 60 * 1000;
@@ -338,21 +344,52 @@ export const maxAttemptsFor = (
   );
 
 /**
- * Delay before the retry that follows attempt number `attemptsMade`:
- * exponential from the subscription's initial backoff, floored, capped, with
- * +/-20% jitter so retries of one outage do not arrive in lockstep
+ * Delay after attempt number `attemptsMade`, before jitter: exponential from
+ * the subscription's initial backoff, floored and capped
+ */
+const baseBackoffMs = (
+  attemptsMade: number,
+  subscription: { initialBackoffMs: number; backoffMultiplier: number },
+): number => {
+  const initial = Math.max(subscription.initialBackoffMs, MIN_BACKOFF_MS);
+  const multiplier = Math.max(subscription.backoffMultiplier, 1);
+  const exponent = Math.max(attemptsMade - 1, 0);
+  return Math.min(initial * multiplier ** exponent, MAX_BACKOFF_MS);
+};
+
+/**
+ * Delay before the retry that follows attempt number `attemptsMade`: the base
+ * backoff with +/-20% jitter, so retries of one outage do not arrive in
+ * lockstep
  */
 export const backoffDelayMs = (
   attemptsMade: number,
   subscription: { initialBackoffMs: number; backoffMultiplier: number },
   random: () => number = Math.random,
 ): number => {
-  const initial = Math.max(subscription.initialBackoffMs, MIN_BACKOFF_MS);
-  const multiplier = Math.max(subscription.backoffMultiplier, 1);
-  const exponent = Math.max(attemptsMade - 1, 0);
-  const base = Math.min(initial * multiplier ** exponent, MAX_BACKOFF_MS);
-  const jittered = base * (0.8 + 0.4 * random());
+  const jittered =
+    baseBackoffMs(attemptsMade, subscription) * (0.8 + 0.4 * random());
   return Math.round(Math.min(jittered, MAX_BACKOFF_MS));
+};
+
+/**
+ * Whether attempt number `attempt` is the first one a delivery makes after
+ * failing for DELETION_FAILING_ALERT_MS. Worked out from the retry policy
+ * instead of remembered, so it is true once per delivery whichever worker makes
+ * the attempt, and after a restart
+ */
+const isFirstLateAttempt = (
+  attempt: number,
+  subscription: { initialBackoffMs: number; backoffMultiplier: number },
+): boolean => {
+  let before = 0;
+  for (let made = 1; made < attempt - 1; made++)
+    before += baseBackoffMs(made, subscription);
+  if (attempt < 2 || before >= DELETION_FAILING_ALERT_MS) return false;
+  return (
+    before + baseBackoffMs(attempt - 1, subscription) >=
+    DELETION_FAILING_ALERT_MS
+  );
 };
 
 /** Map an HTTP status to its error class */
@@ -588,6 +625,49 @@ const attemptDelivery = async (
 const ALERT_NAME_LENGTH = 80;
 
 /**
+ * A subscription's name for an alert. A tenant names its subscription, so the
+ * name is flattened to one short line before it goes into a subject
+ */
+const alertName = (name: string): string =>
+  toHeaderLine(name).slice(0, ALERT_NAME_LENGTH);
+
+/**
+ * Tell operators a deletion is still failing while it is being retried. Its key
+ * is separate from the give-up alert's, so neither hides the other, and is
+ * shared by an organization's deletions, so an outage sends one email an hour.
+ * Like the give-up email, it carries no account, workspace, event or delivery id
+ */
+const surfaceFailingDeletion = (
+  deps: DeliveryDeps,
+  details: {
+    subscriptionName: string;
+    organizationId: string;
+    eventType: string;
+    attempts: number;
+    httpStatus: number | null;
+    errorClass: DeliveryErrorClass;
+    error: string;
+  },
+): void => {
+  const name = alertName(details.subscriptionName);
+
+  void (deps.alert ?? opsAlert)({
+    key: `deletion-delivery-failing:${details.organizationId}`,
+    subject: `Vortex is still failing to deliver a deletion to ${name}`,
+    lines: [
+      `Vortex has tried to deliver ${details.eventType} for about 20 minutes (${details.attempts} attempts): ${details.error} (${details.errorClass}). The receiver may still hold data it should have deleted.`,
+      ...(details.httpStatus === 401
+        ? [
+            "HTTP 401 usually means the receiver's webhook secret does not match the subscription's.",
+          ]
+        : []),
+      "Vortex keeps retrying, so a fix within the retry period needs no redelivery. Another email follows if it gives up.",
+      "Other deletions that start failing within the hour, to this or any other receiver, are not emailed.",
+    ],
+  });
+};
+
+/**
  * Report a delivery that will not be attempted again. The operator alert is
  * keyed by subscription, so a receiver that keeps failing sends one email an
  * hour, not one per event; it is sent in the background and never throws.
@@ -629,12 +709,7 @@ const surfaceFinalFailure = (
     },
   });
 
-  // A tenant names its subscription, so its name is flattened to one short
-  // line before it goes into a subject
-  const name = toHeaderLine(
-    details.subscriptionName ?? details.subscriptionId,
-  ).slice(0, ALERT_NAME_LENGTH);
-
+  const name = alertName(details.subscriptionName ?? details.subscriptionId);
   const attempts = `${details.attempts} attempt${details.attempts === 1 ? "" : "s"}`;
 
   if (DELETION_EVENT_TYPES.has(details.eventType)) {
@@ -798,6 +873,20 @@ const runAttempt = async (
     errorClass: result.errorClass,
     nextRetryAt,
   });
+
+  if (
+    DELETION_EVENT_TYPES.has(delivery.eventType) &&
+    isFirstLateAttempt(attempt, subscription)
+  )
+    surfaceFailingDeletion(deps, {
+      subscriptionName: subscription.name,
+      organizationId: delivery.organizationId,
+      eventType: delivery.eventType,
+      attempts: attempt,
+      httpStatus: result.httpStatus,
+      errorClass: result.errorClass,
+      error: result.error,
+    });
 };
 
 /** Drizzle-backed store */
