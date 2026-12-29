@@ -13,7 +13,7 @@ services:
 
   hatchet:
     container_name: hatchet
-    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest@sha256:de05db2be0287955b6c335fbdffe1af294caabc87d0a2ac343c0ef19bbce3f3a
     network_mode: host
     depends_on:
       hatchet-db:
